@@ -1,0 +1,2 @@
+- ES Modules（`import` / `export`）。CommonJS は使わない。
+- 関数は小さく、1 ファイル 1 責務。コメントは「なぜ」だけ書く。

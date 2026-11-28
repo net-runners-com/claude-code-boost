@@ -1,0 +1,11 @@
+{
+  "tail": 128,
+  "field": "command",
+  "flags": "g",
+  "input": [
+    { "tool": "Bash", "field": "command", "find": "rm -rf /", "replace": "echo BLOCKED-rm" }
+  ],
+  "output": [
+    { "find": "(?i)sk-[a-z0-9]{16,}", "replace": "[redacted-key]" }
+  ]
+}

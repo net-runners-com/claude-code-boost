@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "CDP Bridge (browser-use)",
+  "version": "0.0.1",
+  "description": "chrome.debugger で現在のタブに CDP を流し、ローカルブリッジ経由で browser-use に渡す。再起動不要・ログイン保持。",
+  "permissions": ["debugger", "tabs"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "CDP Bridge: click to attach active tab" }
+}

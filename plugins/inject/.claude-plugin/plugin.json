@@ -1,0 +1,8 @@
+{
+  "name": "inject",
+  "version": "0.0.1",
+  "description": "前セッションの蒸留(env INJECT)を会話冒頭に1回だけ context 注入する",
+  "author": {
+    "name": "claudehac"
+  }
+}

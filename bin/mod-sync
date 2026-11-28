@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""mod-sync — ~/.claude/local-plugins/ に置いた mod(プラグイン)フォルダを登録して常時ロードさせる。
+
+「ファイルで追加」: mod フォルダを ~/.claude/local-plugins/<name>/ に置く(または cp)→ mod-sync 実行。
+各フォルダを hiroto-local marketplace の plugins と settings の enabledPlugins に反映し、
+function-hook を含む mod があれば CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 を settings.env に入れる。
+
+必須構造(各フォルダ): .claude-plugin/plugin.json  (hooks/ があれば function-hook mod)
+
+使い方:
+  mod-sync [--list] [--add <dir>] [--remove <name>]
+  mod-sync              全フォルダを登録(冪等)
+  mod-sync --add ./tools/court-guard   dir をコピーしてから登録
+  mod-sync --remove court-guard        enabledPlugins/marketplace/フォルダを外す
+"""
+import json, os, sys, shutil, argparse, time
+
+LP = os.path.expanduser("~/.claude/local-plugins")
+MKT = os.path.join(LP, ".claude-plugin", "marketplace.json")
+SETTINGS = os.path.expanduser("~/.claude/settings.json")
+MKT_NAME = "hiroto-local"
+
+def load(p, default):
+    try: return json.load(open(p))
+    except Exception: return default
+
+def backup(p):
+    if os.path.exists(p): shutil.copy(p, f"{p}.modbak-{int(time.time())}")
+
+def plugin_meta(d):
+    pj = os.path.join(d, ".claude-plugin", "plugin.json")
+    if not os.path.isfile(pj): return None
+    m = load(pj, {})
+    return {"name": m.get("name") or os.path.basename(d),
+            "desc": m.get("description", ""),
+            "has_hooks": os.path.isdir(os.path.join(d, "hooks"))}
+
+def mod_dirs():
+    out = []
+    if not os.path.isdir(LP): return out
+    for n in sorted(os.listdir(LP)):
+        d = os.path.join(LP, n)
+        if not os.path.isdir(d) or n.startswith("."): continue
+        m = plugin_meta(d)
+        if m: out.append((d, m))
+    return out
+
+def enable_one(st, name):
+    """指定 mod を有効化し、hooks があれば function hooks も立てる。"""
+    st.setdefault("enabledPlugins", {})[f"{name}@{MKT_NAME}"] = True
+    d = os.path.join(LP, name)
+    m = plugin_meta(d)
+    if m and m["has_hooks"]:
+        st.setdefault("env", {})["CLAUDE_CODE_ENABLE_FUNCTION_HOOKS"] = "1"
+
+def sync(enable_names=None):
+    """既定: marketplace 登録のみ(有効化はしない)。enable_names のものだけ有効化する。"""
+    mkt = load(MKT, {"name": MKT_NAME, "description": "ローカル専用プラグイン置き場", "owner": {"name": "hiroto"}, "plugins": []})
+    st = load(SETTINGS, {})
+    backup(MKT); backup(SETTINGS)
+    names_in_mkt = {p["name"] for p in mkt.get("plugins", [])}
+    registered = []
+    for d, m in mod_dirs():
+        if m["name"] not in names_in_mkt:
+            mkt["plugins"].append({"name": m["name"], "source": f"./{os.path.basename(d)}", "description": m["desc"]})
+            registered.append(m["name"])
+    for name in (enable_names or []):
+        enable_one(st, name)
+    json.dump(mkt, open(MKT, "w"), ensure_ascii=False, indent=2)
+    json.dump(st, open(SETTINGS, "w"), ensure_ascii=False, indent=2)
+    print(f"marketplace 登録 {len(mod_dirs())} 件 / 新規登録: {registered or 'none'}")
+    if enable_names: print(f"  有効化: {enable_names}")
+    print("  （有効化は --add / --enable のみ。登録だけでは on にしない）")
+
+def do_list():
+    for d, m in mod_dirs():
+        st = load(SETTINGS, {})
+        on = st.get("enabledPlugins", {}).get(f'{m["name"]}@{MKT_NAME}') is True
+        print(f'  [{"on " if on else "off"}] {m["name"]}{" (hooks)" if m["has_hooks"] else ""}  {m["desc"][:50]}')
+
+def do_add(src):
+    src = os.path.abspath(src)
+    m = plugin_meta(src)
+    if not m: print(f"mod-sync: {src} に .claude-plugin/plugin.json が無い", file=sys.stderr); sys.exit(1)
+    dst = os.path.join(LP, m["name"])
+    if os.path.abspath(dst) != src:
+        shutil.rmtree(dst, ignore_errors=True); shutil.copytree(src, dst)
+        # 生成物の types は除去
+        shutil.rmtree(os.path.join(dst, ".claude-plugin", "types"), ignore_errors=True)
+        print(f"copied {src} -> {dst}")
+    sync(enable_names=[m["name"]])
+
+def do_remove(name):
+    backup(MKT); backup(SETTINGS)
+    mkt = load(MKT, {}); st = load(SETTINGS, {})
+    mkt["plugins"] = [p for p in mkt.get("plugins", []) if p["name"] != name]
+    st.get("enabledPlugins", {}).pop(f"{name}@{MKT_NAME}", None)
+    json.dump(mkt, open(MKT, "w"), ensure_ascii=False, indent=2)
+    json.dump(st, open(SETTINGS, "w"), ensure_ascii=False, indent=2)
+    shutil.rmtree(os.path.join(LP, name), ignore_errors=True)
+    print(f"removed {name} (marketplace/enabledPlugins/folder)")
+
+def main():
+    ap = argparse.ArgumentParser(prog="mod-sync")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--add", metavar="DIR")
+    ap.add_argument("--remove", metavar="NAME")
+    ap.add_argument("--enable", metavar="NAME")
+    ap.add_argument("--disable", metavar="NAME")
+    a = ap.parse_args()
+    if a.list: do_list()
+    elif a.add: do_add(a.add)
+    elif a.remove: do_remove(a.remove)
+    elif a.enable: sync(enable_names=[a.enable])
+    elif a.disable:
+        st=load(SETTINGS,{}); backup(SETTINGS)
+        st.get("enabledPlugins",{}).pop(f"{a.disable}@{MKT_NAME}",None)
+        json.dump(st,open(SETTINGS,"w"),ensure_ascii=False,indent=2); print(f"disabled {a.disable}")
+    else: sync()
+
+if __name__ == "__main__":
+    main()

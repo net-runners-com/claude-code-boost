@@ -1,0 +1,37 @@
+{
+  "env": { "CLAUDE_PROD_MODE": "1" },
+  "permissions": {
+    "defaultMode": "default",
+    "deny": [
+      "Read(**/.env)", "Read(**/.env.local)", "Read(**/.env.production)", "Read(**/.env.prod)", "Read(**/.env.staging)", "Read(**/.env.development)",
+      "Read(**/*.pem)", "Read(**/*.key)", "Read(**/id_rsa)", "Read(**/id_ed25519)", "Read(**/credentials.json)", "Read(**/.npmrc)", "Read(**/.netrc)", "Read(**/.pgpass)",
+      "Edit(**/.env)", "Edit(**/.env.local)", "Edit(**/.env.production)", "Edit(**/.env.prod)", "Edit(**/.env.staging)", "Edit(**/.env.development)",
+      "Edit(**/*.pem)", "Edit(**/*.key)", "Edit(**/id_rsa)", "Edit(**/id_ed25519)", "Edit(**/credentials.json)",
+      "Bash(sudo:*)",
+      "Bash(git push --force:*)", "Bash(git push -f:*)",
+      "Bash(git reset --hard:*)", "Bash(git clean:*)",
+      "Bash(terraform apply:*)", "Bash(terraform destroy:*)",
+      "Bash(kubectl delete:*)", "Bash(kubectl apply:*)",
+      "Bash(npm publish:*)", "Bash(pnpm publish:*)", "Bash(yarn publish:*)",
+      "Bash(wrangler deploy:*)", "Bash(vercel --prod:*)", "Bash(fly deploy:*)"
+    ],
+    "ask": [ "Bash(git push:*)" ]
+  },
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [ { "type": "command", "command": "$HOME/.claude/modes/prod/hooks/session-start.sh", "timeout": 10 } ] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [ { "type": "command", "command": "$HOME/.claude/modes/prod/hooks/prompt.sh", "timeout": 10 } ] }
+    ],
+    "PreToolUse": [
+      { "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [ { "type": "command", "command": "$HOME/.claude/modes/prod/hooks/guard.sh", "timeout": 10 } ] },
+      { "matcher": "Bash",
+        "hooks": [ { "type": "command", "command": "node $HOME/.claude/hooks/test-gate.mjs pretooluse", "timeout": 180 } ] }
+    ],
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "node $HOME/.claude/hooks/test-gate.mjs stop", "timeout": 180 } ] }
+    ]
+  }
+}

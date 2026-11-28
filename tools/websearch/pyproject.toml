@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "websearch"
+description = "Operator-controlled web search (SearXNG + cloak): CLI + OSINT + DDG. Core stdlib-only; ddg via ddgs (pure-HTTP)."
+readme = "README.md"
+requires-python = ">=3.9"
+# コアは stdlib のみ。ddgs は DuckDuckGo の pure-HTTP 取得(primp のブラウザ TLS 偽装)専用の任意依存。
+dependencies = ["ddgs"]
+dynamic = ["version"]
+
+[project.scripts]
+websearch = "websearch.cli:main"
+webfetch = "websearch.cli:fetch_main"
+
+[tool.hatch.version]
+path = "src/websearch/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/websearch"]

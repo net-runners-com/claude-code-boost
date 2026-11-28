@@ -1,0 +1,17 @@
+{
+  "description": "誤アカウントへの kaggle 書き込みを止める",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/kgauth_guard.py\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "name": "serverdash",
+  "version": "1.0.0",
+  "description": "ローカルで起動中のサーバーと登録済みホスティング URL を一覧表示するダッシュボード（http://127.0.0.1:3999）",
+  "author": { "name": "hiroto" },
+  "keywords": ["localhost", "ports", "dashboard", "superset"]
+}

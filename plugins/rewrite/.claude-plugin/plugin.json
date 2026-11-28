@@ -1,0 +1,8 @@
+{
+  "name": "rewrite",
+  "version": "0.0.1",
+  "description": "rewrite tool input and model output by rules",
+  "author": {
+    "name": "claudehac"
+  }
+}

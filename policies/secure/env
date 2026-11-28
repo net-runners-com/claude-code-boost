@@ -1,0 +1,51 @@
+# claude-mode が起動前に source する。secret-guard に policy 設定を注入し、Presidio analyzer を起動確認する。
+# ユーザー設定のフック (RTK の cat→rtk read 書き換え、read-once の allow) は policy のフックと競合して
+# 「最後に終わった方が勝つ」ため、環境変数でも無効化する (setting-sources と二重化)
+export RTK_DISABLED=1 READ_ONCE_DISABLED=1
+export SECRET_GUARD_CONFIG="$HOME/.claude/policies/secure/secret-guard.json"
+_ANALYZER="http://127.0.0.1:5002"
+_GW="${CREATESKILL_DIR:-$HOME/.superset/projects/createskill}/gateway"
+if ! curl -sf --max-time 2 "$_ANALYZER/health" >/dev/null 2>&1; then
+  if [ -f "$_GW/docker-compose.yml" ] && command -v docker >/dev/null; then
+    echo "[secure] presidio-analyzer を起動中..." >&2
+    (cd "$_GW" && ANTHROPIC_API_KEY=x LITELLM_MASTER_KEY=x docker compose up -d presidio-analyzer >/dev/null 2>&1) || true
+    for _i in $(seq 1 45); do curl -sf --max-time 2 "$_ANALYZER/health" >/dev/null 2>&1 && break; sleep 2; done
+  fi
+fi
+if curl -sf --max-time 2 "$_ANALYZER/health" >/dev/null 2>&1; then
+  # ウォームアップ (コールドスタート時の初回 analyze は数十秒かかり、フックのタイムアウト→fail-open の原因になる)
+  _t0=$(date +%s); curl -s --max-time 120 -o /dev/null -X POST "$_ANALYZER/analyze" -H 'content-type: application/json' -d '{"text":"warmup 山田","language":"ja"}'; _t1=$(date +%s)
+  echo "[secure] presidio-analyzer OK ($_ANALYZER, warmup $((_t1-_t0))s)" >&2
+elif [ "${SECURE_ALLOW_NO_ANALYZER:-0}" = "1" ]; then
+  echo "[secure] WARN: analyzer 不在。正規表現のみで続行 (SECURE_ALLOW_NO_ANALYZER=1)" >&2
+  # ユーザー設定のフック (RTK の cat→rtk read 書き換え、read-once の allow) は policy のフックと競合して
+# 「最後に終わった方が勝つ」ため、環境変数でも無効化する (setting-sources と二重化)
+export RTK_DISABLED=1 READ_ONCE_DISABLED=1
+export SECRET_GUARD_CONFIG="$HOME/.claude/policies/secure/secret-guard.noanalyzer.json"
+else
+  echo "[secure] ERROR: presidio-analyzer ($_ANALYZER) に接続できない。人名等の検出ができないため起動を中止。" >&2
+  echo "         起動: cd $_GW && ANTHROPIC_API_KEY=x LITELLM_MASTER_KEY=x docker compose up -d presidio-analyzer" >&2
+  echo "         正規表現のみで妥協するなら SECURE_ALLOW_NO_ANALYZER=1" >&2
+  exit 1
+fi
+# Ollama (第2検出器・任意)。無ければ警告のみ
+if curl -sf --max-time 2 http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+  if curl -s --max-time 2 http://127.0.0.1:11434/api/tags | grep -q '"qwen2.5:3b"'; then echo "[secure] ollama qwen2.5:3b OK (人名の第2検出器)" >&2
+  else echo "[secure] WARN: ollama は動いているが qwen2.5:3b が無い → ollama pull qwen2.5:3b" >&2; fi
+else
+  echo "[secure] WARN: ollama 不在。人名検出は spaCy NER のみ (カタカナ名・珍しい姓名の見逃しが増える)" >&2
+fi
+# 画像検査用 venv (opencv/YuNet)。無ければ uv で作る
+_V="${SECURE_VENV:-$HOME/.cache/claude-secure-venv}"
+if [ ! -x "$_V/bin/python" ] || ! "$_V/bin/python" -c "import cv2" 2>/dev/null; then
+  if command -v uv >/dev/null; then
+    echo "[secure] 画像検査環境を作成中 (opencv-python-headless)..." >&2
+    uv venv -q "$_V" && uv pip install -q --python "$_V/bin/python" opencv-python-headless || echo "[secure] WARN: venv 作成失敗。画像/PDF の Read は全て拒否される" >&2
+  else
+    echo "[secure] WARN: uv が無く画像検査環境を作れない。画像/PDF の Read は全て拒否される" >&2
+  fi
+fi
+for _t in tesseract pdftoppm pdftotext; do command -v $_t >/dev/null || echo "[secure] WARN: $_t が無い。画像/PDF の Read は全て拒否される (brew install tesseract tesseract-lang poppler)" >&2; done
+if curl -s --max-time 2 http://127.0.0.1:11434/api/tags 2>/dev/null | grep -q '"qwen2.5vl:3b"'; then echo "[secure] ollama qwen2.5vl:3b OK (画像の第3判定)" >&2
+else echo "[secure] WARN: qwen2.5vl:3b が無い → ollama pull qwen2.5vl:3b (画像判定は OCR+顔検出のみ)" >&2; fi
+unset _ANALYZER _GW _i _V _t _t0 _t1

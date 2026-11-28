@@ -1,0 +1,11 @@
+{
+  "name": "lint",
+  "stages": [
+    {"id": "syntax", "on": "tool.post", "match": {"tool": "Edit"},
+     "run": "node --check {file}",
+     "inject": true},
+    {"id": "todo", "on": "prompt",
+     "run": "grep -rn 'TODO' src | head -5",
+     "inject": true}
+  ]
+}

@@ -1,0 +1,16 @@
+.DS_Store
+__pycache__/
+node_modules/
+.venv/
+*.bak-*
+.claude/settings.local.json
+# claude-trace / desktop-trace の復号結果（Authorization / Cookie / 会話が入る）
+build-analysis/
+**/trace/runs/
+# 実行時の個人データ
+ghunt-*.json
+.graft/
+
+# 別レポ (private) で管理
+plugins/opengole/
+plugins/cfauth/

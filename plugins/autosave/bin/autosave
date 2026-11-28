@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""autosave — 会話が中断/終了した時に transcript を蒸留して保存する(graft とは別機能)。
+
+Stop / SessionEnd フックから stdin(JSON: transcript_path, session_id, cwd) で呼ばれる。
+フックなので何があっても exit 0(fail-open)。distill は自己完結で持つ(graft に実行時依存しない)。
+
+設定(ハードコードしない。解決順: 環境変数 AUTOSAVE_CONFIG > プラグイン同梱 config/autosave.json
+      > ~/.claude/config/autosave.json > 下の既定):
+  save_dir               保存先(cwd 相対) 既定 ".graft/autosave"
+  keep                   残す件数 既定 20
+  budget                 1ファイルの文字数上限 既定 8000
+  min_conclusion_chars / max_users / user_truncate / max_conclusions /
+  conclusion_truncate / max_files   ← 蒸留の各閾値(graft と同形)
+"""
+import json, os, sys, time
+# distill は graft と共有の単一ソース(同 dir の distill.py = graft/bin/distill.py への symlink。
+# mod-sync の copytree が installed へ実体コピーする)。symlink 起動でも realpath で解決。
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from distill import distill
+
+DEFAULTS = {
+    "save_dir": ".graft/autosave", "keep": 20, "budget": 8000,
+    "min_conclusion_chars": 40, "max_users": 15, "user_truncate": 200,
+    "max_conclusions": 3, "conclusion_truncate": 1200, "max_files": 40,
+}
+
+def load_config():
+    cand = [os.environ.get("AUTOSAVE_CONFIG"),
+            os.path.join(os.environ.get("CLAUDE_PLUGIN_ROOT", ""), "config", "autosave.json") if os.environ.get("CLAUDE_PLUGIN_ROOT") else None,
+            os.path.expanduser("~/.claude/config/autosave.json")]
+    cfg = dict(DEFAULTS)
+    for p in cand:
+        if not p: continue
+        try:
+            with open(os.path.expanduser(p)) as f:
+                u = json.load(f)
+            if isinstance(u, dict):
+                cfg.update({k: v for k, v in u.items() if k in DEFAULTS})
+            break
+        except FileNotFoundError:
+            continue
+        except Exception:
+            break
+    return cfg
+
+def main():
+    try: payload = json.load(sys.stdin)
+    except Exception: payload = {}
+    tp = payload.get("transcript_path")
+    sid = payload.get("session_id") or "unknown"
+    project = payload.get("cwd") or os.getcwd()
+    if not tp or not os.path.isfile(tp):
+        return  # 中断が早すぎて transcript 未生成なら黙って終わる
+    cfg = load_config()
+    d = os.path.join(project, cfg["save_dir"])
+    try:
+        os.makedirs(d, exist_ok=True)
+        out = os.path.join(d, f"{sid}-{time.strftime('%Y%m%dT%H%M%S')}.md")
+        open(out, "w").write(distill(tp, cfg, "autosave"))
+        saved = sorted((os.path.join(d, f) for f in os.listdir(d) if f.endswith(".md")),
+                       key=os.path.getmtime, reverse=True)
+        for old in saved[cfg["keep"]:]:
+            try: os.remove(old)
+            except Exception: pass
+    except Exception:
+        return
+
+if __name__ == "__main__":
+    try: main()
+    finally: sys.exit(0)  # フックは常に fail-open

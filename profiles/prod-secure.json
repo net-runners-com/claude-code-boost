@@ -1,0 +1,10 @@
+{
+  "name": "prod-secure",
+  "include": [
+    "~/.claude/modes/prod",
+    "~/.claude/policies/secure"
+  ],
+  "settings": [],
+  "env": [],
+  "pipeline": []
+}

@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""agent — サブエージェント定義(.claude/agents/*.md)を管理する。
+
+Claude Code はサブエージェントを以下から読む:
+  - project: ./.claude/agents/*.md (サブディレクトリ含む)
+  - user:    ~/.claude/agents/*.md
+frontmatter: name(必須) description(必須) model effort tools color whenToUse disableModelInvocation omitClaudeMd
+本文 = そのエージェントのシステムプロンプト。
+
+使い方:
+  agent list                      user/project のエージェント一覧
+  agent add <name> [opts]         .md を雛形生成(既定 project)
+     --user                       ~/.claude/agents/ に作る
+     --model opus|sonnet|haiku    モデル
+     --effort low|medium|high|xhigh|max
+     --tools "Read, Edit, Bash"   使えるツール(省略=全部)
+     --desc "..."                 description(いつ使うか)
+     --omit-claudemd              CLAUDE.md を読ませない
+  agent validate                  frontmatter 検証(name/description/重複)
+"""
+import os, sys, argparse, re, glob
+
+USER_DIR = os.path.expanduser("~/.claude/agents")
+PROJ_DIR = "./.claude/agents"
+
+def parse_front(path):
+    try: s = open(path).read()
+    except Exception: return {}
+    m = re.match(r"^---\n(.*?)\n---", s, re.S)
+    if not m: return {}
+    fm = {}
+    for line in m.group(1).splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1); fm[k.strip()] = v.strip()
+    return fm
+
+def do_list():
+    for scope, d in (("user", USER_DIR), ("project", PROJ_DIR)):
+        files = sorted(glob.glob(os.path.join(d, "**", "*.md"), recursive=True))
+        if not files: continue
+        print(f"[{scope}] {d}")
+        for f in files:
+            fm = parse_front(f)
+            print(f"  {fm.get('name','?'):<20} model={fm.get('model','-'):<7} effort={fm.get('effort','-'):<6} tools={fm.get('tools','(all)')[:40]}")
+
+def do_add(a):
+    name = a.name
+    if not re.match(r"^[A-Za-z0-9_-]+$", name) or name.startswith("-"):
+        print("agent: name は英数字/_/- のみ、先頭 '-' 不可", file=sys.stderr); sys.exit(1)
+    d = USER_DIR if a.user else PROJ_DIR
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, f"{name}.md")
+    if os.path.exists(path):
+        print(f"agent: 既に存在: {path}", file=sys.stderr); sys.exit(1)
+    fm = [f"name: {name}", f"description: {a.desc or 'TODO: いつこのエージェントを使うか'}"]
+    if a.model: fm.append(f"model: {a.model}")
+    if a.effort: fm.append(f"effort: {a.effort}")
+    if a.tools: fm.append(f"tools: {a.tools}")
+    if a.omit_claudemd: fm.append("omitClaudeMd: true")
+    body = a.prompt or "このエージェントの役割をここに書く（これがシステムプロンプトになる）。"
+    open(path, "w").write("---\n" + "\n".join(fm) + "\n---\n\n" + body + "\n")
+    print(f"created {path}")
+    print("  description と本文(システムプロンプト)を編集して。次回 claude 起動から使える。")
+
+def do_validate():
+    seen = {}; bad = 0
+    for scope, d in (("user", USER_DIR), ("project", PROJ_DIR)):
+        for f in sorted(glob.glob(os.path.join(d, "**", "*.md"), recursive=True)):
+            fm = parse_front(f); n = fm.get("name")
+            if not n: print(f"  NG {f}: name 無し → ロードされない"); bad += 1; continue
+            if not fm.get("description"): print(f"  NG {f}: description 無し → ロードされない"); bad += 1
+            if ":" in n: print(f"  NG {f}: name に ':' は不可"); bad += 1
+            key = (os.path.dirname(f), n)
+            if key in seen: print(f"  NG 重複 name '{n}': {seen[key]} と {f}（片方が黙って捨てられる）"); bad += 1
+            else: seen[key] = f
+    print("validate: 問題なし" if bad == 0 else f"validate: {bad} 件の問題")
+
+def main():
+    ap = argparse.ArgumentParser(prog="agent")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list")
+    ad = sub.add_parser("add"); ad.add_argument("name")
+    ad.add_argument("--user", action="store_true"); ad.add_argument("--model")
+    ad.add_argument("--effort"); ad.add_argument("--tools"); ad.add_argument("--desc")
+    ad.add_argument("--prompt"); ad.add_argument("--omit-claudemd", action="store_true")
+    sub.add_parser("validate")
+    a = ap.parse_args()
+    {"list": lambda: do_list(), "add": lambda: do_add(a), "validate": lambda: do_validate()}[a.cmd]()
+
+if __name__ == "__main__":
+    main()

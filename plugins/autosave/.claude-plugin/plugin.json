@@ -1,0 +1,5 @@
+{
+  "name": "autosave",
+  "description": "会話の中断/終了時に transcript を蒸留保存する（Stop/SessionEnd フック）。graft とは別機能",
+  "version": "0.1.0"
+}

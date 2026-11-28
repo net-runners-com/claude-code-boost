@@ -1,0 +1,7 @@
+{
+  "name": "kgauth",
+  "version": "1.0.0",
+  "description": "Kaggle の API トークンをアカウント単位で保存してプロジェクトごとに使い分け、別アカウントへの push を止める",
+  "author": { "name": "hiroto" },
+  "keywords": ["kaggle", "auth", "multi-account"]
+}

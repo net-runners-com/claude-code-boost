@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""claude-up — カスタマイズ層の単一入口(Laravel の artisan about / migrate 相当)。
+
+意図は .claude/claude.json(manifest) に宣言し、このコマンドで反映・確認する。
+手で settings.json を編集しない。バイナリ非侵襲。
+
+manifest (.claude/claude.json, 全フィールド任意):
+  {
+    "description": "このプロジェクトの説明",
+    "plugins":  ["graft-rewrite", "graft-inject"],   # 有効化する local plugin 名
+    "agents":   true,                                  # true なら agent validate を走らせる
+    "env":      true                                   # true なら env-sync を走らせる(既定 true)
+  }
+
+使い方:
+  claude-up                現状を1表で(about)。何も変更しない
+  claude-up --apply        manifest を反映: env-sync → plugin 有効化 → agent 検証
+  claude-up --project DIR  対象(既定 cwd)
+  claude-up --prune        --apply 時 env-sync に --prune を渡す
+"""
+import os, sys, json, argparse, subprocess, glob, re
+
+BIN = os.path.dirname(os.path.abspath(__file__))
+LP = os.path.expanduser("~/.claude/local-plugins")
+USER_SETTINGS = os.path.expanduser("~/.claude/settings.json")
+MKT_NAME = "hiroto-local"
+
+def load(p, default=None):
+    try: return json.load(open(p))
+    except Exception: return default
+
+def run(argv):
+    return subprocess.run(argv, capture_output=True, text=True)
+
+def manifest(cdir):
+    return load(os.path.join(cdir, "claude.json"), {}) or {}
+
+def front_name(path):
+    try: s = open(path).read()
+    except Exception: return None
+    m = re.match(r"^---\n(.*?)\n---", s, re.S)
+    if not m: return None
+    for line in m.group(1).splitlines():
+        if line.startswith("name:"): return line.split(":",1)[1].strip()
+    return None
+
+def about(proj):
+    cdir = os.path.join(proj, ".claude")
+    mf = manifest(cdir)
+    print(f"# claude-up  project: {proj}")
+    if mf.get("description"): print(f"  {mf['description']}")
+    # CC 本体 version(非侵襲層が前提にしてる版。manifest の pinnedVersion と照合し drift を出す)
+    vdir = os.path.expanduser("~/.local/share/claude/versions")
+    vers = sorted(v for v in (os.listdir(vdir) if os.path.isdir(vdir) else []) if re.match(r"^\d", v))
+    cur = vers[-1] if vers else "?"
+    pin = mf.get("pinnedVersion")
+    vdrift = f"  ← pin {pin} と不一致(更新された: 設定キー/env名の互換を確認)" if pin and pin != cur else ""
+    print(f"  claude-code: {cur}{vdrift}")
+    # env
+    st = load(os.path.join(cdir, "settings.json"), {}) or {}
+    env = st.get("env", {})
+    cfgs = sorted(glob.glob(os.path.join(cdir, "config", "*.json")))
+    dotenv = os.path.isfile(os.path.join(cdir, ".env"))
+    print(f"\n[env]      settings.json env: {len(env)} 件  /  config/: {len(cfgs)} ファイル  /  .env: {'有' if dotenv else '無'}")
+    for cf in cfgs: print(f"             config/{os.path.basename(cf)}")
+    # plugins (global enabledPlugins と manifest の照合)
+    us = load(USER_SETTINGS, {}) or {}
+    enabled = {k.split("@")[0] for k, v in us.get("enabledPlugins", {}).items() if v is True}
+    want = set(mf.get("plugins", []))
+    installed = {os.path.basename(d) for d in glob.glob(os.path.join(LP, "*")) if os.path.isdir(d) and not os.path.basename(d).startswith(".")}
+    print(f"\n[plugins]  manifest: {len(want)}  /  有効(global): {len(enabled)}  /  投入済み: {len(installed)}")
+    for name in sorted(want | enabled | installed):
+        on = "on " if name in enabled else "off"
+        inst = "" if name in installed else "  (未install: mod-sync --add 必要)"
+        if name in want and name not in enabled:   drift = "  ← 未反映(--apply で有効化)"
+        elif name in enabled and name not in want:  drift = "  ← manifest 未記載(意図?事故?)"
+        elif name in installed and name not in enabled and name not in want: drift = "  ← 投入済み未有効(新規?)"
+        else: drift = ""
+        print(f"             [{on}] {name}{inst}{drift}")
+    # tools
+    tools = [os.path.basename(d) for d in sorted(glob.glob(os.path.join(cdir, "tools", "*"))) if os.path.isdir(d)]
+    print(f"\n[tools]    {len(tools)}: {', '.join(tools) or 'none'}")
+    # agents
+    agents = []
+    for f in sorted(glob.glob(os.path.join(cdir, "agents", "**", "*.md"), recursive=True)):
+        n = front_name(f); agents.append(n or f"? ({os.path.basename(f)} name無し)")
+    print(f"\n[agents]   {len(agents)}: {', '.join(agents) or 'none'}")
+    # skills
+    skills = [os.path.basename(os.path.dirname(f)) for f in glob.glob(os.path.join(cdir, "skills", "*", "SKILL.md"))]
+    print(f"[skills]   {len(skills)}: {', '.join(skills) or 'none'}")
+
+def apply(proj, prune):
+    cdir = os.path.join(proj, ".claude")
+    mf = manifest(cdir)
+    print("== env-sync ==")
+    if mf.get("env", True):
+        argv = [sys.executable, os.path.join(BIN, "env-sync"), "--project", proj]
+        if prune: argv.append("--prune")
+        r = run(argv); print(r.stdout.strip() or r.stderr.strip())
+    else:
+        print("  skip (manifest env:false)")
+    print("\n== plugins ==")
+    for name in mf.get("plugins", []):
+        r = run([sys.executable, os.path.join(BIN, "mod-sync"), "--enable", name])
+        print(f"  {name}: {r.stdout.strip() or r.stderr.strip()}")
+    if not mf.get("plugins"): print("  manifest に plugins なし")
+    print("\n== agents validate ==")
+    if mf.get("agents"):
+        r = run([sys.executable, os.path.join(BIN, "agent"), "validate"])
+        print(r.stdout.strip() or r.stderr.strip())
+    else:
+        print("  skip (manifest agents 未指定)")
+    print("\n-- after --")
+    about(proj)
+
+def main():
+    ap = argparse.ArgumentParser(prog="claude-up")
+    ap.add_argument("--project", default=os.getcwd())
+    ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--prune", action="store_true")
+    a = ap.parse_args()
+    proj = os.path.abspath(a.project)
+    if not os.path.isdir(os.path.join(proj, ".claude")):
+        print(f"claude-up: {proj}/.claude が無い", file=sys.stderr); sys.exit(1)
+    apply(proj, a.prune) if a.apply else about(proj)
+
+if __name__ == "__main__":
+    main()

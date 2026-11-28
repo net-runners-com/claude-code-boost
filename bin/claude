@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# プロジェクト専用ラッパー: claude を --setting-sources project,local で起動する。
+# user グローバル（~/.claude の skill/mcp/plugin/CLAUDE.md/settings）を読まず、
+# このプロジェクトの .claude/ と .claude/*.local.json だけを設定ソースにする。
+# メインをこれで起動すれば、サブエージェントもこのソース指定を継承する。
+#
+# 使い方:  ./bin/claude [通常の claude 引数...]
+set -euo pipefail
+
+# このラッパー自身のパス（PATH に bin/ があっても自分を再帰呼びしないため）
+self="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/claude"
+
+# PATH 上の「自分でない」最初の claude を実体として使う
+real=""
+IFS=: read -ra _paths <<<"$PATH"
+for d in "${_paths[@]}"; do
+  c="$d/claude"
+  [ -x "$c" ] && [ "$c" != "$self" ] || continue
+  real="$c"; break
+done
+# フォールバック: Homebrew / 標準の場所
+[ -n "$real" ] || for c in /opt/homebrew/bin/claude /usr/local/bin/claude "$HOME/.local/bin/claude"; do
+  [ -x "$c" ] && [ "$c" != "$self" ] && { real="$c"; break; }
+done
+[ -n "$real" ] || { echo "bin/claude: 実体の claude が PATH に見つからない" >&2; exit 127; }
+
+extra=()
+
+# ルート共通デフォルト設定を --settings で注入（全プロジェクト共通）。
+# 既定の場所: 実体 claude の 1つ上のディレクトリの親（= superset ルート）の claude-defaults.json。
+# $CLAUDE_DEFAULTS で上書き可。呼び出し側が既に --settings を渡していれば触らない。
+DEFAULTS="${CLAUDE_DEFAULTS:-$(dirname "$(dirname "$real")")/claude-defaults.json}"
+case " $* " in
+  *" --settings "*|*" --settings="*) ;;
+  *) [ -f "$DEFAULTS" ] && extra+=(--settings "$DEFAULTS") ;;
+esac
+
+# 設定ソースを project,local に絞る（user グローバル除外）。既指定なら触らない。
+case " $* " in
+  *" --setting-sources "*|*" --setting-sources="*) ;;
+  *) extra+=(--setting-sources project,local) ;;
+esac
+
+# プロジェクト固有プラグイン: .claude/plugins/ に symlink があれば --plugin-dir で読む
+# （bin/plugins-link で張る）。既に --plugin-dir 指定があれば触らない。
+PLOCAL="$PWD/.claude/plugins"
+case " $* " in
+  *" --plugin-dir "*|*" --plugin-dir="*) ;;
+  *) [ -d "$PLOCAL" ] && [ -n "$(ls -A "$PLOCAL" 2>/dev/null)" ] && extra+=(--plugin-dir "$PLOCAL") ;;
+esac
+
+# プロジェクト固有 MCP: .claude/mcp.json があれば --mcp-config で読む（bin/mcp-link が書く）。
+# （Claude Code が自動で読むのはルート直下の .mcp.json だけなので、.claude/ に置く場合はここで渡す）
+# 既に --mcp-config 指定があれば触らない。
+MLOCAL="$PWD/.claude/mcp.json"
+case " $* " in
+  *" --mcp-config "*|*" --mcp-config="*) ;;
+  *) [ -f "$MLOCAL" ] && extra+=(--mcp-config "$MLOCAL") ;;
+esac
+
+# プロジェクト固有 system prompt: .claude/system.md があれば --append-system-prompt-file で読む。
+SLOCAL="$PWD/.claude/system.md"
+case " $* " in
+  *" --append-system-prompt-file "*|*" --append-system-prompt-file="*|*" --append-system-prompt "*) ;;
+  *) [ -f "$SLOCAL" ] && extra+=(--append-system-prompt-file "$SLOCAL") ;;
+esac
+
+# ルートのものはホワイトリスト方式: .claude/settings.json の "hac" に書いたものだけ読む（書かなければ読まない）。
+#   "hac": {"skills": [...], "agents": [...], "commands": [...], "plugins": [...], "pipelines": [...]}
+# skills/agents/commands はプールから symlink を集めた生成プラグイン（キャッシュ）を --plugin-dir で渡す。
+# plugins はプール(~/.claude/plugins-index)の各ディレクトリをそのまま --plugin-dir で渡す。
+# プロジェクト固有の skill/agent は .claude/skills/・.claude/agents/ に直接作る（ここでは触らない）。
+HAC="$PWD/.claude/settings.json"
+if [ -f "$HAC" ] && command -v jq >/dev/null 2>&1 && jq -e '.hac' "$HAC" >/dev/null 2>&1; then
+  SPOOL="${SKILLS_POOL:-$HOME/.claude/skills-index}"
+  APOOL="${AGENTS_POOL:-$HOME/.claude/agents}"
+  CPOOL="${COMMANDS_POOL:-$HOME/.claude/commands}"
+  PPOOL="${PLUGINS_POOL:-$HOME/.claude/plugins-index}"
+  GEN="${XDG_CACHE_HOME:-$HOME/.cache}/claude-hac/$(printf '%s' "$PWD" | shasum | cut -c1-12)/hac-bundle"
+  rm -rf "$GEN"; mkdir -p "$GEN/.claude-plugin" "$GEN/skills" "$GEN/agents" "$GEN/commands"
+  printf '{"name":"hac","version":"0.0.0","description":"root items whitelisted by .claude/settings.json hac"}\n' > "$GEN/.claude-plugin/plugin.json"
+  n=0
+  while IFS= read -r sk; do [ -n "$sk" ] || continue
+    if [ -e "$SPOOL/$sk" ]; then ln -sfn "$SPOOL/$sk" "$GEN/skills/$sk"; n=$((n+1)); else echo "bin/claude: skill '$sk' がプールに無い" >&2; fi
+  done < <(jq -r '.hac.skills[]? // empty' "$HAC")
+  while IFS= read -r ag; do [ -n "$ag" ] || continue
+    if [ -e "$APOOL/$ag.md" ]; then ln -sfn "$APOOL/$ag.md" "$GEN/agents/$ag.md"; n=$((n+1)); else echo "bin/claude: agent '$ag' がプールに無い" >&2; fi
+  done < <(jq -r '.hac.agents[]? // empty' "$HAC")
+  while IFS= read -r cm; do [ -n "$cm" ] || continue
+    if [ -e "$CPOOL/$cm.md" ]; then ln -sfn "$CPOOL/$cm.md" "$GEN/commands/$cm.md"; n=$((n+1)); else echo "bin/claude: command '$cm' がプールに無い" >&2; fi
+  done < <(jq -r '.hac.commands[]? // empty' "$HAC")
+  [ "$n" -gt 0 ] && extra+=(--plugin-dir "$GEN")
+  while IFS= read -r pl; do [ -n "$pl" ] || continue
+    if [ -e "$PPOOL/$pl" ]; then extra+=(--plugin-dir "$PPOOL/$pl"); else echo "bin/claude: plugin '$pl' がプールに無い" >&2; fi
+  done < <(jq -r '.hac.plugins[]? // empty' "$HAC")
+  # pipelines: .claude/pipelines/<name>.* から複数選べる。CLAUDE_PIPELINE(カンマ区切り)で pipeline に渡す
+  PIPES="$(jq -r '[.hac.pipelines[]?] | join(",")' "$HAC")"
+  [ -n "$PIPES" ] && export CLAUDE_PIPELINE="$PIPES"
+fi
+
+exec "$real" "${extra[@]}" "$@"

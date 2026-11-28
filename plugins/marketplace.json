@@ -1,0 +1,39 @@
+{
+  "name": "claude-code-boost",
+  "description": "claude-code-boost のローカルプラグイン",
+  "owner": {
+    "name": "hiroto"
+  },
+  "plugins": [
+    {
+      "name": "serverdash",
+      "source": "./serverdash",
+      "description": "起動中のローカルサーバーとホスティング URL の一覧ダッシュボード"
+    },
+    {
+      "name": "kgauth",
+      "source": "./kgauth",
+      "description": "Kaggle の API トークンをプロジェクトごとに分離する。誤アカウントでの push を防ぐ。"
+    },
+    {
+      "name": "rewrite",
+      "source": "./rewrite",
+      "description": "rewrite tool input and model output by rules"
+    },
+    {
+      "name": "inject",
+      "source": "./inject",
+      "description": "前セッションの蒸留(env GRAFT_INJECT)を会話冒頭に1回だけ context 注入する"
+    },
+    {
+      "name": "autosave",
+      "source": "./autosave",
+      "description": "会話の中断/終了時に transcript を蒸留保存する（Stop/SessionEnd フック）。graft とは別機能"
+    },
+    {
+      "name": "barnowl",
+      "source": "./barnowl",
+      "description": "ローカル OpenAI 互換 Claude/Codex サーバー barnowl を操作（start/stop/status, creds, beacon, messages.oauth/log/capture/rewrite）"
+    }
+  ]
+}

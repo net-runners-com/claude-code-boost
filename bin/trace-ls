@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+"""trace-ls [run-dir] [--host H] [--grep PAT] — claude-trace のフロー一覧を表示する。
+
+引数なしなら最新の run を使う。--grep は URL の部分一致。"""
+import json, os, sys, glob
+
+args = [a for a in sys.argv[1:]]
+host = grep = None
+if "--host" in args: host = args.pop(args.index("--host") + 1); args.remove("--host")
+if "--grep" in args: grep = args.pop(args.index("--grep") + 1); args.remove("--grep")
+
+root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                    "build-analysis", "trace", "runs")
+run = args[0] if args else max(glob.glob(os.path.join(root, "*")), key=os.path.getmtime, default=None)
+if not run or not os.path.isdir(run):
+    sys.exit("trace-ls: run ディレクトリが無い: " + str(run))
+
+idx = os.path.join(run, "index.jsonl")
+if not os.path.exists(idx):
+    sys.exit("trace-ls: index.jsonl が無い: " + idx)
+
+print(run)
+tot_req = tot_resp = 0
+for line in open(idx):
+    try: r = json.loads(line)
+    except Exception: continue
+    h = r["url"].split("/")[2]
+    if host and host not in h: continue
+    if grep and grep not in r["url"]: continue
+    tot_req += r["req_bytes"]; tot_resp += r["resp_bytes"]
+    print(f'{r["n"][:4]} {r["status"]:>3} {r["method"]:<6} '
+          f'{r["url"][:78]:<78} req={r["req_bytes"]:>9,} resp={r["resp_bytes"]:>9,}')
+print(f'{"":>5}{"":>4} {"合計":<6} {"":<78} req={tot_req:>9,} resp={tot_resp:>9,}')

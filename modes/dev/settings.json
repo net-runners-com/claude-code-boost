@@ -1,0 +1,4 @@
+{
+  "env": { "CLAUDE_MODE": "dev" },
+  "permissions": { "defaultMode": "acceptEdits" }
+}

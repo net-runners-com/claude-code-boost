@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# 中央カタログ(既定 ~/.claude/mcp-catalog.json)から選んだ MCP サーバ定義を
+# プロジェクトの .claude/mcp.json に書き、.claude/settings.json の enabledMcpjsonServers に登録。
+#   mcp-link <name>... | --all | --list | --current | --clear
+set -euo pipefail
+CATALOG="${MCP_CATALOG:-$HOME/.claude/mcp-catalog.json}"
+case "${1:-}" in
+  --list)    python3 -c "import json;print('\n'.join(sorted(json.load(open('$CATALOG')))))"; exit 0;;
+  --current) python3 -c "import json,os;print('\n'.join((json.load(open('.claude/mcp.json')).get('mcpServers') or {}))) if os.path.exists('.claude/mcp.json') else print('(none)')"; exit 0;;
+  --clear)   rm -f .claude/mcp.json; python3 - <<'PY'
+import json,os
+p='.claude/settings.json'
+if os.path.exists(p):
+    d=json.load(open(p)); d['enabledMcpjsonServers']=[]; json.dump(d,open(p,'w'),indent=2)
+PY
+             echo "cleared .claude/mcp.json + enabledMcpjsonServers"; exit 0;;
+  "" ) echo "usage: mcp-link <name>... | --all | --list | --current | --clear" >&2; exit 1;;
+esac
+ARGS="$*"
+[ "$ARGS" = "--all" ] && ARGS="$(python3 -c "import json;print(' '.join(json.load(open('$CATALOG'))))")"
+python3 - "$CATALOG" $ARGS <<'PY'
+import json,sys,os
+cat=json.load(open(sys.argv[1])); names=sys.argv[2:]
+os.makedirs('.claude',exist_ok=True)
+mcp=json.load(open('.claude/mcp.json')) if os.path.exists('.claude/mcp.json') else {}
+mcp.setdefault('mcpServers',{})
+added=[]
+for n in names:
+    if n in cat: mcp['mcpServers'][n]=cat[n]; added.append(n)
+    else: print('skip (カタログに無い):',n,file=sys.stderr)
+json.dump(mcp,open('.claude/mcp.json','w'),indent=2)
+# settings の enabledMcpjsonServers に追記
+os.makedirs('.claude',exist_ok=True)
+sp='.claude/settings.json'
+s=json.load(open(sp)) if os.path.exists(sp) else {}
+cur=set(s.get('enabledMcpjsonServers') or [])
+cur.update(mcp['mcpServers'].keys())
+s['enabledMcpjsonServers']=sorted(cur)
+json.dump(s,open(sp,'w'),indent=2)
+print('linked MCP:',', '.join(added) or '(none)','-> .claude/mcp.json + enabledMcpjsonServers')
+PY

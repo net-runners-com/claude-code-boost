@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# claude を mode / policy 付きで起動する。
+#   claude-mode --mode prod --policy secure [claude の引数...]
+#   claude-mode prod [args...]            # 旧形式（mode 位置引数）
+#   claude-mode --mask contacts ...   # 何をマスクするか (secret-guard のプロファイル)
+#   claude-mode --list
+#   claude-mode --dry-run ...             # 合成した settings と実行コマンドを表示して終了
+#
+# mode   = $CLAUDE_MODES_DIR    (既定 ~/.claude/modes)/<name>/     … どう働くか
+# policy = $CLAUDE_POLICIES_DIR (既定 ~/.claude/policies)/<name>/  … データをどう扱うか（複数可）
+# 各ディレクトリ: settings.json(必須) system-prompt.md forbidden-args env hooks/
+# 合成ロジックは bin/lib/compose.sh を profile 側と共有。
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/lib/compose.sh"
+MODES_DIR="${CLAUDE_MODES_DIR:-$HOME/.claude/modes}"
+POLICIES_DIR="${CLAUDE_POLICIES_DIR:-$HOME/.claude/policies}"
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/claude-modes"; mkdir -p "$CACHE"
+
+list() {
+  echo "modes ($MODES_DIR):"
+  for d in "$MODES_DIR"/*/; do [ -f "$d/settings.json" ] || continue; printf '  %-10s %s\n' "$(basename "$d")" "$(sed -n '1s/^# *//p' "$d/system-prompt.md" 2>/dev/null)"; done
+  echo "policies ($POLICIES_DIR):"
+  for d in "$POLICIES_DIR"/*/; do [ -f "$d/settings.json" ] || continue; printf '  %-10s %s\n' "$(basename "$d")" "$(sed -n '1s/^# *//p' "$d/system-prompt.md" 2>/dev/null)"; done
+}
+
+MODE=""; POLICIES=(); DRY=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --list|-l) list; exit 0;;
+    --dry-run) DRY=1; shift;;
+    --mode|-M) MODE="$2"; shift 2;;
+    --policy|-P) POLICIES+=("$2"); shift 2;;
+    --mask) export SECRET_GUARD_PROFILE="$2"; shift 2;;   # secret-guard のマスク対象プロファイル (full/standard/contacts/names/secrets-only)。profileLock の policy では無視される
+    --) shift; break;;
+    -*) break;;
+    *) if [ -z "$MODE" ] && [ -f "$MODES_DIR/$1/settings.json" ]; then MODE="$1"; shift; else break; fi;;
+  esac
+done
+[ -n "$MODE" ] || [ ${#POLICIES[@]} -gt 0 ] || { echo "usage: claude-mode [--mode <m>] [--policy <p>]... [claude args] | --list" >&2; list >&2; exit 1; }
+
+DIRS=(); LABEL=""
+if [ -n "$MODE" ]; then
+  [ -f "$MODES_DIR/$MODE/settings.json" ] || { echo "claude-mode: mode '$MODE' が無い" >&2; list >&2; exit 1; }
+  DIRS+=("$MODES_DIR/$MODE"); LABEL="$MODE"
+fi
+for p in ${POLICIES[@]+"${POLICIES[@]}"}; do
+  [ -f "$POLICIES_DIR/$p/settings.json" ] || { echo "claude-mode: policy '$p' が無い" >&2; list >&2; exit 1; }
+  DIRS+=("$POLICIES_DIR/$p"); LABEL="${LABEL:+$LABEL+}$p"
+done
+
+# 各ディレクトリ → 合成に渡すファイル列
+SET_FILES=(); PROMPT_FILES=(); ENV_FILES=(); SS_FILES=()
+for d in "${DIRS[@]}"; do
+  SET_FILES+=("$d/settings.json"); PROMPT_FILES+=("$d/system-prompt.md")
+  ENV_FILES+=("$d/env"); SS_FILES+=("$d/setting-sources")
+done
+
+# 禁止引数（全ディレクトリの forbidden-args の和）
+for d in "${DIRS[@]}"; do
+  compose_check_forbidden "claude-mode[$(basename "$d")]" "$d/forbidden-args" -- "$@" || exit 1
+done
+
+MERGED="$CACHE/$LABEL.settings.json"
+compose_settings "$MERGED" "${SET_FILES[@]}"
+
+PROMPT="$CACHE/$LABEL.system-prompt.md"
+HAS_PROMPT=0; [ "$(compose_prompt "$PROMPT" "${PROMPT_FILES[@]}")" != 0 ] && HAS_PROMPT=1
+
+compose_env "${ENV_FILES[@]}"
+export CLAUDE_MODE="${MODE:-}" CLAUDE_POLICY="$(IFS=,; echo "${POLICIES[*]:-}")"
+
+ARGS=(--settings "$MERGED")
+SRC="$(compose_setting_sources "${SS_FILES[@]}")"
+[ -n "$SRC" ] && ARGS+=(--setting-sources "$SRC")
+[ $HAS_PROMPT = 1 ] && ARGS+=(--append-system-prompt-file "$PROMPT")
+if [ $DRY = 1 ]; then
+  echo "# merged settings: $MERGED"; cat "$MERGED"; echo "# system prompt: $PROMPT ($(wc -l < "$PROMPT") lines)"
+  echo "# exec: claude ${ARGS[*]} $*"; exit 0
+fi
+exec claude "${ARGS[@]}" "$@"

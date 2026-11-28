@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# cloud — 現在のプロジェクトを Anthropic クラウドセッションで実行し、スマホ用に QR を出す。
+#
+# 目的: PC を閉じてもスマホ(Claude アプリ)で同一セッションを継続する。エージェント本体は
+#       クラウドで走り、ツールはクラウドのサンドボックス(git ブランチ checkout)で実行される。
+#       成果はブランチ/PR で返る。
+#
+# 前提:
+#   - `claude` CLI が --cloud 対応(2.1.289 で確認)。
+#   - `gh` 認証済み。GitHub リモートが無いプロジェクトは自動作成する(--private)。
+#   - `qrencode` で端末に QR を描く(スマホで読むとアプリがそのセッションを開く)。
+#
+# 使い方:
+#   cloud run "<タスク>" [--ref BRANCH] [--public] [--dir DIR]
+#   cloud attach <id|url>     PC から再アタッチ (= claude --cloud <id|url>)
+#   cloud ls                  クラウドセッション一覧 (= claude logs)
+#   cloud stop <id>           停止 (= claude stop <id>)
+#   cloud qr <url>            既存セッション URL の QR を再表示
+#   cloud help
+#
+# 注意: `cloud run` はそのリポのコードを Anthropic クラウドに送る(egress)。
+set -euo pipefail
+
+CLAUDE_BIN="${CLAUDE_BIN:-claude}"
+
+die() { echo "cloud: $*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+show_qr() {
+  local url="$1"
+  echo
+  echo "  $url"
+  echo
+  if have qrencode; then
+    qrencode -t ANSIUTF8 -m 2 "$url"
+    echo "  ↑ スマホの Claude アプリでスキャン → このクラウドセッションを開く"
+  else
+    echo "  (qrencode が無いので QR 省略: brew install qrencode)"
+  fi
+}
+
+ensure_remote() {
+  # GitHub リモートが無ければ自動作成して push。既にあれば現ブランチを push。
+  local top name branch visibility="$1"
+  top="$(git rev-parse --show-toplevel 2>/dev/null)" || die "git リポジトリではない"
+  branch="$(git -C "$top" branch --show-current)"
+  [ -n "$branch" ] || die "detached HEAD。ブランチを切ってから実行して"
+
+  if git -C "$top" remote get-url origin >/dev/null 2>&1; then
+    echo "cloud: push $branch -> origin" >&2
+    git -C "$top" push -u origin "$branch" >&2
+  else
+    name="$(basename "$top")"
+    echo "cloud: origin が無いので GitHub に $name を作成 ($visibility)" >&2
+    have gh || die "gh が無い。GitHub リモートを手動で設定して"
+    gh repo create "$name" "--$visibility" --source="$top" --remote=origin --push >&2
+  fi
+  printf '%s' "$branch"
+}
+
+cmd_run() {
+  local task="" ref="" visibility="private" dir=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --ref) ref="$2"; shift 2 ;;
+      --public) visibility="public"; shift ;;
+      --dir) dir="$2"; shift 2 ;;
+      -h|--help) grep '^#' "$0" | grep -v '^#!' | sed 's/^# \{0,1\}//'; return 0 ;;
+      -*) die "不明なオプション: $1" ;;
+      *) task="$1"; shift ;;
+    esac
+  done
+  [ -n "$task" ] || die "タスク説明が要る: cloud run \"<タスク>\""
+  [ -n "$dir" ] && cd "$dir"
+
+  local branch base out url
+  branch="$(ensure_remote "$visibility")"
+  base="${ref:-$branch}"
+
+  echo "cloud: クラウドセッション作成中 (base=$base) …" >&2
+  # stdin を切って非対話モードで作成。Created cloud session + URL を拾う。
+  out="$("$CLAUDE_BIN" --cloud "$task" --ref "$base" </dev/null 2>&1)" || {
+    echo "$out" >&2
+    die "クラウドセッション作成に失敗 (上の出力参照)"
+  }
+  echo "$out"
+  url="$(printf '%s\n' "$out" | grep -oE 'https://claude\.ai/code/[A-Za-z0-9/_-]+' | head -1 || true)"
+  if [ -n "$url" ]; then
+    show_qr "$url"
+  else
+    echo "cloud: 出力から URL を抽出できなかった。上の出力を確認して(フォーマット要調整)" >&2
+  fi
+}
+
+cmd_attach() { [ $# -ge 1 ] || die "cloud attach <id|url>"; exec "$CLAUDE_BIN" --cloud "$1"; }
+cmd_ls()     { exec "$CLAUDE_BIN" logs "$@"; }
+cmd_stop()   { [ $# -ge 1 ] || die "cloud stop <id>"; exec "$CLAUDE_BIN" stop "$@"; }
+cmd_qr()     { [ $# -ge 1 ] || die "cloud qr <url>"; show_qr "$1"; }
+
+main() {
+  local sub="${1:-help}"; shift || true
+  case "$sub" in
+    run)    cmd_run "$@" ;;
+    attach) cmd_attach "$@" ;;
+    ls|list) cmd_ls "$@" ;;
+    stop)   cmd_stop "$@" ;;
+    qr)     cmd_qr "$@" ;;
+    help|-h|--help) grep '^#' "$0" | grep -v '^#!' | sed 's/^# \{0,1\}//' ;;
+    *) die "不明なサブコマンド: $sub ('cloud help')" ;;
+  esac
+}
+main "$@"

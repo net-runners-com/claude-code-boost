@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# プロジェクトの .claude/skills/ に、集約プール(既定 ~/.claude/skills-index)の
+# スキルへの symlink を張る。project-only 運用(bin/claude の --setting-sources project,local)
+# と組み合わせると「このプロジェクトはこの symlink 分の skill だけ」になる。
+#
+#   skills-link <name> [<name>...]   # 指定スキルを symlink
+#   skills-link --all                # プール全部
+#   skills-link --list               # プールの一覧
+#   skills-link --clear              # このプロジェクトの .claude/skills/ を空に
+#   skills-link --current            # 今張ってある symlink 一覧
+# 環境変数 SKILLS_POOL でプールを上書き可。
+set -euo pipefail
+POOL="${SKILLS_POOL:-$HOME/.claude/skills-index}"
+DEST=".claude/skills"
+real() { python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$1"; }
+
+case "${1:-}" in
+  --list)    ls "$POOL"; exit 0;;
+  --current) ls -l "$DEST" 2>/dev/null || echo "(none)"; exit 0;;
+  --clear)   rm -rf "$DEST"; echo "cleared $DEST"; exit 0;;
+  --all)     set -- $(ls "$POOL");;
+  "" )       echo "usage: skills-link <name>... | --all | --list | --current | --clear" >&2; exit 1;;
+esac
+
+mkdir -p "$DEST"; n=0
+for name in "$@"; do
+  src="$POOL/$name"
+  [ -e "$src" ] || { echo "skip (プールに無い): $name" >&2; continue; }
+  ln -sfn "$(real "$src")" "$DEST/$name" && n=$((n+1))
+done
+echo "linked $n skill(s) into $DEST  (pool: $POOL)"

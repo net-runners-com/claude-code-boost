@@ -1,0 +1,12 @@
+{
+  "name": "legal",
+  "stages": [
+    {"id": "fetch", "on": "prompt",
+     "run": "websearch meta '{prompt}' -n 5 --format jsonl --fields title,url",
+     "inject": true},
+    {"id": "verify", "on": "stop",
+     "run": "python3 .claude/pipelines/verify_legal.py",
+     "gate": "exit0",
+     "on_fail": "検証未通過: {stderr}。根拠URL(現行性)と免責を入れて再度。"}
+  ]
+}

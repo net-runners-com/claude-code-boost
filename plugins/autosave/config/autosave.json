@@ -1,0 +1,11 @@
+{
+  "save_dir": ".graft/autosave",
+  "keep": 20,
+  "budget": 8000,
+  "min_conclusion_chars": 40,
+  "max_users": 15,
+  "user_truncate": 200,
+  "max_conclusions": 3,
+  "conclusion_truncate": 1200,
+  "max_files": 40
+}

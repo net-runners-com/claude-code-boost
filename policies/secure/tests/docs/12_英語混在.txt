@@ -1,0 +1,5 @@
+Patient Summary (for referral)
+Name: Hanako Yamada (山田 花子)  DOB: 1960-04-12  Sex: F  MRN: P-2026-00417
+Address: 1-2-3 Jinnan, Shibuya-ku, Tokyo 150-0041  Phone: +81-90-1234-5678  Email: hanako.yamada@example-corp.co.jp
+Dx: Hypertension, T2DM. Meds: amlodipine 5mg qd, metformin 500mg bid.
+Emergency contact: Kenta Yamada (son) +81-3-9876-5432

@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""env-sync — Laravel の config/ + .env 方式。
+
+構造(どの env キーがあり既定は何か)は `.claude/config/*.json` が持ち(commit)、
+実際の値/上書きは `.claude/.env`(gitignore)が持つ。env-sync が両者を解決して
+`.claude/settings.json` の `env` にコンパイルする(= Claude Code が読む場所)。バイナリ非侵襲。
+
+  .claude/config/*.json   ← 構造 + 既定(concern 単位: telemetry.json, websearch.json ...) commit
+  .claude/.env            ← 値の上書き(KEY=VALUE)                                        gitignore
+  .claude/settings.json   ← env-sync が env を書き込む(コンパイル後)
+
+config/<concern>.json の形:
+  { "env": {
+      "DISABLE_TELEMETRY": "1",
+      "WEBSEARCH_CONFIG": "${PROJECT}/.claude/tools/websearch/config/websearch.json",
+      "OLLAMA_HOST": "${OLLAMA_HOST:-http://127.0.0.1:11434}"
+  } }
+
+値の中で使える参照(Laravel の env('KEY','default') 相当):
+  ${VAR}          .env か実行環境の VAR。無ければ空
+  ${VAR:-default} VAR 無しなら default
+  ${PROJECT}      プロジェクト絶対パス
+
+.env は上書きのみ(flat KEY=VALUE)。config に無いキーも入れられる。
+
+使い方:
+  env-sync                 config/*.json + .env を settings.json の env にコンパイル
+  env-sync --list          現在 settings.json env に入っている値
+  env-sync --project DIR   対象プロジェクト(既定 cwd)
+  env-sync --prune         config/.env のどちらにも無いキーを settings.json env から消す
+"""
+import os, sys, json, argparse, re, shutil, time, glob
+
+REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+
+def read_dotenv(path):
+    out = {}
+    if not os.path.isfile(path): return out
+    for raw in open(path):
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line: continue
+        k, v = line.split("=", 1); k = k.strip(); v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'): v = v[1:-1]
+        out[k] = v
+    return out
+
+def resolve(value, dotenv, project):
+    if not isinstance(value, str): return value
+    value = value.replace("${PROJECT}", project).replace("$PROJECT", project)
+    def sub(m):
+        var, default = m.group(1), m.group(2)
+        if var in dotenv: return dotenv[var]
+        if var in os.environ: return os.environ[var]
+        return default if default is not None else ""
+    return REF.sub(sub, value)
+
+def main():
+    ap = argparse.ArgumentParser(prog="env-sync")
+    ap.add_argument("--project", default=os.getcwd())
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--prune", action="store_true")
+    a = ap.parse_args()
+    proj = os.path.abspath(a.project)
+    cdir = os.path.join(proj, ".claude")
+    settings = os.path.join(cdir, "settings.json")
+    if not os.path.isfile(settings):
+        print(f"env-sync: {settings} が無い", file=sys.stderr); sys.exit(1)
+    d = json.load(open(settings))
+    if a.list:
+        for k, v in (d.get("env") or {}).items(): print(f"  {k}={v}")
+        return
+    dotenv = read_dotenv(os.path.join(cdir, ".env"))
+    # config/*.json を concern 順(ファイル名)でマージ。後勝ち。
+    compiled = {}
+    sources = {}  # key -> どの config から来たか(診断用)
+    for cf in sorted(glob.glob(os.path.join(cdir, "config", "*.json"))):
+        try: block = (json.load(open(cf)) or {}).get("env", {})
+        except Exception as e:
+            print(f"env-sync: {cf} パース失敗: {e}", file=sys.stderr); sys.exit(1)
+        for k, v in block.items():
+            compiled[k] = resolve(v, dotenv, proj); sources[k] = os.path.basename(cf)
+    # .env の生キーは最優先の上書き(config に無いキーも通す)
+    for k, v in dotenv.items():
+        compiled[k] = v; sources[k] = ".env"
+    if not compiled and not a.prune:
+        print(f"env-sync: config/*.json も .env も空。{cdir}/config/ に concern.json を置く", file=sys.stderr); return
+    shutil.copy(settings, f"{settings}.envbak-{int(time.time())}")
+    env = d.setdefault("env", {})
+    if a.prune:
+        for k in [k for k in env if k not in compiled]: del env[k]
+    env.update(compiled)
+    json.dump(d, open(settings, "w"), ensure_ascii=False, indent=2)
+    print(f"env-sync: {len(compiled)} 件を env に反映" + ("（prune 有効）" if a.prune else ""))
+    for k in compiled: print(f"  {k:<32} ← {sources[k]}")
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""claude-pipeline — Claude Code のフック上に「宣言的パイプライン層」を敷くツール。
+
+一度配線すれば、あとは .claude/pipelines/<name>.(yaml|json) を書くだけで
+独自パイプライン(fetch→execute→verify→done 等)を設計できる。強制実行はフック実行。
+
+使い方:
+  pipeline init [name]        # 雛形生成 + アクティブ化
+  pipeline list               # 利用可能な pipeline
+  pipeline use <name>         # アクティブ切替 (.claude/pipeline.active)
+  pipeline status             # 現在のアクティブ + stage 一覧
+  pipeline install [--write]  # settings.json へのフック配線を表示/追記
+  pipeline hook <Event>       # フックから呼ばれるディスパッチャ(内部用)
+
+spec 形式(JSON か YAML。YAML は PyYAML があれば):
+  { "name":"legal",
+    "stages":[
+      {"id":"fetch","on":"prompt","run":"websearch meta '{prompt}' -n 5","inject":true},
+      {"id":"lint","on":"tool.post","match":{"tool":"Edit"},"run":"ruff check {file}"},
+      {"id":"verify","on":"stop","run":"python .claude/pipelines/verify.py",
+       "gate":"exit0","on_fail":"検証未通過: {stderr}"}
+    ] }
+
+on の値 → フックイベント:
+  prompt=UserPromptSubmit  tool.pre=PreToolUse  tool.post=PostToolUse
+  stop=Stop  session.start=SessionStart
+  subagent.start=SubagentStart  subagent.stop=SubagentStop   # サブエージェント用。match.agent で agent 名を絞れる
+"""
+import json
+import os
+import re
+import sys
+import subprocess
+
+EVENT_MAP = {
+    "prompt": "UserPromptSubmit",
+    "tool.pre": "PreToolUse",
+    "tool.post": "PostToolUse",
+    "stop": "Stop",
+    "session.start": "SessionStart",
+    "subagent.start": "SubagentStart",
+    "subagent.stop": "SubagentStop",
+}
+EVENT_MAP_REV = {v: k for k, v in EVENT_MAP.items()}
+MAX_INJECT = 12000
+
+
+def _die(msg, code=1):
+    print(msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def pipelines_dir(cwd=None):
+    return os.path.join(cwd or os.getcwd(), ".claude", "pipelines")
+
+
+def active_file(cwd=None):
+    return os.path.join(cwd or os.getcwd(), ".claude", "pipeline.active")
+
+
+def load_spec(path):
+    with open(path) as f:
+        raw = f.read()
+    if path.endswith((".yaml", ".yml")):
+        try:
+            import yaml
+        except ImportError:
+            _die(f"{path}: YAML には PyYAML が要る(pip install pyyaml)。または .json を使う")
+        return yaml.safe_load(raw)
+    return json.loads(raw)
+
+
+def find_spec(name, cwd=None):
+    d = pipelines_dir(cwd)
+    for ext in (".yaml", ".yml", ".json"):
+        p = os.path.join(d, name + ext)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def active_names(cwd=None):
+    """アクティブな pipeline 名のリスト。CLAUDE_PIPELINE(カンマ/空白区切り) が最優先、
+       無ければ .claude/pipeline.active（1 行 1 名）。複数可。"""
+    env = os.environ.get("CLAUDE_PIPELINE")
+    if env:
+        return [n for n in re.split(r"[,\s]+", env) if n]
+    af = active_file(cwd)
+    if os.path.isfile(af):
+        return [n.strip() for n in open(af).read().splitlines() if n.strip()]
+    return []
+
+
+def active_name(cwd=None):
+    """後方互換: 先頭のアクティブ名。"""
+    names = active_names(cwd)
+    return names[0] if names else None
+
+
+def active_spec_paths(cwd=None):
+    """アクティブ spec の実パスのリスト。CLAUDE_PIPELINE_SPEC(パス直指定) があればそれ単独。"""
+    env_spec = os.environ.get("CLAUDE_PIPELINE_SPEC")
+    if env_spec and os.path.isfile(env_spec):
+        return [env_spec]
+    paths = []
+    for n in active_names(cwd):
+        p = find_spec(n, cwd)
+        if p and p not in paths:
+            paths.append(p)
+    return paths
+
+
+def active_spec_path(cwd=None):
+    """アクティブ spec の実パス。CLAUDE_PIPELINE_SPEC(パス直指定) を最優先し、
+       無ければ名前解決(CLAUDE_PIPELINE / .claude/pipeline.active → .claude/pipelines/)。"""
+    env_spec = os.environ.get("CLAUDE_PIPELINE_SPEC")
+    if env_spec and os.path.isfile(env_spec):
+        return env_spec
+    name = active_name(cwd)
+    if not name:
+        return None
+    return find_spec(name, cwd)
+
+
+def spec_display_name(path):
+    try:
+        nm = load_spec(path).get("name")
+    except Exception:
+        nm = None
+    return nm or os.path.splitext(os.path.basename(path))[0]
+
+
+# ---- subcommands ----------------------------------------------------------
+def cmd_list(_):
+    d = pipelines_dir()
+    if not os.path.isdir(d):
+        print("(no .claude/pipelines/)")
+        return
+    act = active_names()
+    for f in sorted(os.listdir(d)):
+        if f.endswith((".yaml", ".yml", ".json")):
+            nm = os.path.splitext(f)[0]
+            print(("* " if nm in act else "  ") + nm)
+
+
+def cmd_use(args):
+    names = [a for a in args if not a.startswith("-")] or _die("usage: pipeline use <name>...")
+    for name in names:
+        if not find_spec(name):
+            _die(f"no such pipeline: {name} (pipeline list)")
+    os.makedirs(os.path.dirname(active_file()), exist_ok=True)
+    with open(active_file(), "w") as f:
+        f.write("\n".join(names) + "\n")
+    print("active: " + ", ".join(names))
+
+
+def cmd_status(_):
+    paths = active_spec_paths()
+    if not paths:
+        print("active: (none)")
+        return
+    for p in paths:
+        name = spec_display_name(p)
+        print(f"active: {name}  ({p})")
+        spec = load_spec(p)
+        for s in spec.get("stages", []):
+            print(f"  - {s.get('id','?'):10} on={s.get('on','?'):12} "
+                  f"{'[gate]' if s.get('gate') else ''}{'[inject]' if s.get('inject') else ''}"
+                  f"  run={s.get('run','')[:50]}")
+
+
+def cmd_init(args):
+    name = args[0] if args else "legal"
+    d = pipelines_dir()
+    os.makedirs(d, exist_ok=True)
+    spec_path = os.path.join(d, name + ".json")
+    if os.path.exists(spec_path):
+        _die(f"already exists: {spec_path}")
+    example = {
+        "name": name,
+        "stages": [
+            {"id": "fetch", "on": "prompt",
+             "run": "websearch meta '{prompt}' -n 5 --format jsonl --fields title,url",
+             "inject": True},
+            {"id": "verify", "on": "stop",
+             "run": f"python3 .claude/pipelines/verify_{name}.py",
+             "gate": "exit0",
+             "on_fail": "検証未通過: {stderr}。根拠を補って再実行。"},
+        ],
+    }
+    with open(spec_path, "w") as f:
+        json.dump(example, f, ensure_ascii=False, indent=2)
+    vp = os.path.join(d, f"verify_{name}.py")
+    if not os.path.exists(vp):
+        with open(vp, "w") as f:
+            f.write("#!/usr/bin/env python3\n"
+                    "# stdin に Stop フックの payload(JSON) が来る。exit0=合格 / 非0=差し戻し。\n"
+                    "import sys, json\n"
+                    "payload = json.load(sys.stdin) if not sys.stdin.isatty() else {}\n"
+                    "# TODO: transcript 等を検査。失敗なら stderr に理由を書いて sys.exit(1)\n"
+                    "sys.exit(0)\n")
+    with open(active_file(), "w") as f:
+        f.write(name + "\n")
+    print(f"created {spec_path}\ncreated {vp}\nactive: {name}")
+    print("次: pipeline install --write  で settings.json に配線")
+
+
+SETTINGS_SNIPPET = {
+    "hooks": {
+        "UserPromptSubmit": [{"hooks": [{"type": "command",
+            "command": "pipeline hook UserPromptSubmit"}]}],
+        "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command",
+            "command": "pipeline hook PreToolUse"}]}],
+        "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command",
+            "command": "pipeline hook PostToolUse"}]}],
+        "Stop": [{"hooks": [{"type": "command", "command": "pipeline hook Stop"}]}],
+        "SessionStart": [{"hooks": [{"type": "command",
+            "command": "pipeline hook SessionStart"}]}],
+        "SubagentStart": [{"hooks": [{"type": "command",
+            "command": "pipeline hook SubagentStart"}]}],
+        "SubagentStop": [{"hooks": [{"type": "command",
+            "command": "pipeline hook SubagentStop"}]}],
+    }
+}
+
+
+def cmd_install(args):
+    snippet = json.dumps(SETTINGS_SNIPPET, ensure_ascii=False, indent=2)
+    if "--write" not in args:
+        print("# .claude/settings.json の hooks にマージ:")
+        print(snippet)
+        print("\n書き込むなら: pipeline install --write")
+        return
+    sp = os.path.join(os.getcwd(), ".claude", "settings.json")
+    os.makedirs(os.path.dirname(sp), exist_ok=True)
+    cur = {}
+    if os.path.isfile(sp):
+        cur = json.load(open(sp))
+    hooks = cur.setdefault("hooks", {})
+    for ev, arr in SETTINGS_SNIPPET["hooks"].items():
+        existing = json.dumps(hooks.get(ev, []))
+        if "pipeline hook" in existing:
+            continue  # 既に配線済み
+        hooks.setdefault(ev, []).extend(arr)
+    with open(sp, "w") as f:
+        json.dump(cur, f, ensure_ascii=False, indent=2)
+    print(f"wired into {sp}")
+
+
+FUNCHOOK_EVENTS = {
+    # 既存 (pipeline v1)
+    "tool.call", "turn.step", "prompt.submit",
+    # 追加 (register.mjs の prompt.compose / command.run / agent.spawn / turn.abort + op:deny)
+    "prompt.compose", "command.run", "agent.spawn", "turn.abort",
+}
+
+
+def cmd_env(args):
+    """アクティブ(or 指定)pipeline の function-hook stage を env 出力。
+       eval "$(pipeline env)" CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 claude ... で有効化。
+       `pipeline env --path <spec>` で spec をパス直指定（profile 用）。"""
+    name = None
+    if args and args[0] == "--path":
+        if len(args) < 2:
+            _die("usage: pipeline env --path <spec>")
+        p = args[1]
+        if not os.path.isfile(p):
+            _die(f"no such pipeline spec: {p}")
+        name = spec_display_name(p)
+        paths = [p]
+    elif args and not args[0].startswith("-"):
+        name = args[0]
+        p = find_spec(name)
+        if not p:
+            _die(f"no such pipeline: {name}")
+        paths = [p]
+    else:
+        paths = active_spec_paths()
+        if not paths:
+            _die("no active pipeline (pipeline use <name>...)")
+        name = ",".join(spec_display_name(x) for x in paths)
+    fh = []
+    for p in paths:
+        fh += [s for s in load_spec(p).get("stages", []) if s.get("on") in FUNCHOOK_EVENTS]
+    payload = json.dumps(fh, ensure_ascii=False)
+    # シェルに食わせる形(シングルクォート内を安全化)
+    esc = payload.replace("'", "'\\''")
+    print(f"export PIPELINE_FUNCHOOKS='{esc}'")
+    print("export CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1")
+    if not fh:
+        print(f"# (pipeline '{name}' に function-hook stage なし)", file=sys.stderr)
+
+
+# ---- hook dispatcher ------------------------------------------------------
+def _render(tpl, ctx):
+    out = tpl
+    for k, v in ctx.items():
+        out = out.replace("{" + k + "}", str(v))
+    return out
+
+
+def cmd_hook(args):
+    if not args:
+        _die("usage: pipeline hook <Event>")
+    event = args[0]
+    try:
+        payload = json.load(sys.stdin) if not sys.stdin.isatty() else {}
+    except Exception:
+        payload = {}
+    cwd = payload.get("cwd") or os.getcwd()
+    sps = active_spec_paths(cwd)
+    if not sps:
+        sys.exit(0)  # パイプライン未選択 = 素通し
+    on_key = EVENT_MAP_REV.get(event)
+    if not on_key:
+        sys.exit(0)
+
+    tool = payload.get("tool_name", "")
+    tinput = payload.get("tool_input", {}) or {}
+    ctx = {
+        "prompt": payload.get("prompt", ""),
+        "tool": tool,
+        "file": tinput.get("file_path", ""),
+        "cwd": cwd,
+        "agent": payload.get("agent_type") or payload.get("agent_name") or "",
+    }
+
+    adds = []  # inject 分は集めて最後に 1 回だけ出力（複数 JSON を避ける）
+    for sp in sps:
+        name = spec_display_name(sp)
+        spec = load_spec(sp)
+        for st in spec.get("stages", []):
+            if st.get("on") != on_key:
+                continue
+            m = st.get("match") or {}
+            if m.get("tool") and m["tool"] != tool:
+                continue
+            if m.get("agent") and m["agent"] != ctx["agent"]:
+                continue  # サブエージェント名で絞る（メイン=空文字には発火しない）
+            run = st.get("run")
+            if not run:
+                continue
+            cmd = _render(run, ctx)
+            env = dict(os.environ, CLAUDE_HOOK_PAYLOAD=json.dumps(payload))
+            try:
+                proc = subprocess.run(cmd, shell=True, capture_output=True,
+                                      text=True, timeout=st.get("timeout", 90),
+                                      input=json.dumps(payload), env=env, cwd=cwd)
+            except subprocess.TimeoutExpired:
+                proc = subprocess.CompletedProcess(cmd, 124, "", "timeout")
+            ctx2 = dict(ctx, stdout=proc.stdout.strip()[:MAX_INJECT],
+                        stderr=(proc.stderr or proc.stdout).strip()[:4000])
+
+            # gate 系(stop / tool.pre): 非0 = 差し戻し/deny（最初の失敗で確定）
+            if st.get("gate"):
+                if proc.returncode == 0:
+                    continue
+                msg = _render(st.get("on_fail", "stage '{id}' failed: {stderr}")
+                              .replace("{id}", st.get("id", "?")), ctx2)
+                msg = f"[{name}/{st.get('id', '?')}] {msg}" if len(sps) > 1 else msg
+                if event in ("Stop", "SubagentStop"):
+                    print(json.dumps({"decision": "block", "reason": msg}))
+                    sys.exit(0)
+                if event == "PreToolUse":
+                    print(json.dumps({"hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": msg}}))
+                    sys.exit(0)
+                print(msg, file=sys.stderr)
+                sys.exit(2)
+
+            # inject 系(prompt / session.start / tool.post): stdout を context 注入
+            if st.get("inject") and proc.stdout.strip():
+                adds.append(f"[pipeline:{name}/{st.get('id')}]\n{proc.stdout.strip()[:MAX_INJECT]}")
+
+    if adds:
+        add = "\n\n".join(adds)
+        if event in ("UserPromptSubmit", "SessionStart", "SubagentStart", "PostToolUse"):
+            print(json.dumps({"hookSpecificOutput": {
+                "hookEventName": event, "additionalContext": add}}))
+        else:
+            print(add)
+    sys.exit(0)
+
+
+CMDS = {"list": cmd_list, "use": cmd_use, "status": cmd_status,
+        "init": cmd_init, "install": cmd_install, "hook": cmd_hook, "env": cmd_env}
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        sys.exit(0)
+    cmd = sys.argv[1]
+    if cmd not in CMDS:
+        _die(f"unknown command: {cmd}\n{__doc__}")
+    CMDS[cmd](sys.argv[2:])
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,264 @@
+#!/usr/bin/env bash
+# kgauth — Kaggle の API トークンをアカウント単位で保存し、プロジェクトごとに使い分ける。
+#
+# なぜ要るか:
+#   kaggle CLI のトークンは既定で ~/.kaggle/access_token に**ひとつだけ**置かれる。
+#   複数の Kaggle アカウントを使い分けていると、直前に置いたトークンのまま
+#   別プロジェクトのカーネルやデータセットを push してしまう。GPU 枠
+#   (週 30 時間・同時 2 セッション) もアカウント単位なので、取り違えると
+#   意図しないアカウントの枠を食う。
+#
+# 仕組み:
+#   kagglesdk/kaggle_env.py の get_access_token_from_env() はトークンを
+#     1. KAGGLE_API_V1_TOKEN_PATH  2. KAGGLE_API_TOKEN (値 or ファイルのパス)  3. ~/.kaggle/access_token
+#   の順に探す。kgauth は KAGGLE_API_TOKEN にアカウントのトークンファイルのパスを入れ、
+#   1 を外して実行する。
+#
+#   ~/.kgauth/accounts/<名前>/access_token   アカウントごとのトークン
+#   <project>/.kgauth/account                そのプロジェクトが使うアカウント名
+#   Kaggle のトークンは wrangler の OAuth と違って更新で入れ替わらないので、
+#   複数の場所に置いても壊れない。それでも置き場はアカウント側の 1 か所にする。
+
+set -euo pipefail
+
+DIRNAME=.kgauth
+SELF=$(basename "$0")
+STORE="${KGAUTH_HOME:-$HOME/.kgauth}"
+ACCOUNTS_DIR="$STORE/accounts"
+GLOBAL_TOKEN="$HOME/.kaggle/access_token"
+
+die() { printf '%s: %s\n' "$SELF" "$*" >&2; exit 1; }
+
+find_root() {
+  local d
+  d=$(cd "${1:-$PWD}" 2>/dev/null && pwd) || return 1
+  while [ -n "$d" ] && [ "$d" != "/" ]; do
+    # ~/.kgauth は共有の置き場であってプロジェクトではない
+    if [ -d "$d/$DIRNAME" ] && [ "$d/$DIRNAME" != "$STORE" ]; then printf '%s\n' "$d"; return 0; fi
+    d=$(dirname "$d")
+  done
+  return 1
+}
+
+default_root() { git rev-parse --show-toplevel 2>/dev/null || printf '%s\n' "$PWD"; }
+
+require_root() {
+  find_root || die "この階層に $DIRNAME が無い。まず '$SELF use <アカウント名>' を実行する。"
+}
+
+valid_name() {
+  case "$1" in
+    ''|*[!A-Za-z0-9._-]*|.*) die "アカウント名に使えるのは英数字と . _ - だけ: '$1'" ;;
+  esac
+}
+
+account_of() { local f="$1/$DIRNAME/account"; if [ -f "$f" ]; then head -1 "$f" | tr -d '[:space:]'; fi; }
+default_account() { if [ -f "$STORE/default" ]; then head -1 "$STORE/default" | tr -d '[:space:]'; fi; }
+account_token() { printf '%s/%s/access_token\n' "$ACCOUNTS_DIR" "$1"; }
+
+list_account_names() {
+  [ -d "$ACCOUNTS_DIR" ] || return 0
+  local d
+  for d in "$ACCOUNTS_DIR"/*/; do if [ -d "$d" ]; then basename "$d"; fi; done
+}
+
+ensure_project_dir() {
+  local root=$1
+  mkdir -p "$root/$DIRNAME"
+  local gi="$root/.gitignore"
+  if git -C "$root" rev-parse --git-dir >/dev/null 2>&1; then
+    # 親の .gitignore で既に無視されていれば足さない（サブディレクトリに置いた場合）
+    if ! git -C "$root" check-ignore -q "$DIRNAME/" 2>/dev/null; then
+      printf '\n# Kaggle アカウントの紐付け (kgauth)\n%s/\n' "$DIRNAME" >> "$gi"
+      printf '%s: %s に %s/ を追記した\n' "$SELF" "$gi" "$DIRNAME"
+    fi
+  fi
+}
+
+# このプロジェクトで使うトークンファイル。紐付けが無ければ失敗する。
+token_of_root() {
+  local a; a=$(account_of "$1")
+  [ -n "$a" ] || die "$1 はアカウントを指していない。'$SELF use <アカウント名>' を実行する。登録済み: $(list_account_names | tr '\n' ' ')"
+  local t; t=$(account_token "$a")
+  [ -f "$t" ] || die "アカウント '$a' のトークンが無い。'$SELF add --as $a' で登録する"
+  printf '%s\n' "$t"
+}
+
+kaggle_with() {
+  local token=$1; shift
+  env -u KAGGLE_API_V1_TOKEN_PATH KAGGLE_API_TOKEN="$token" "$@"
+}
+
+# トークンが誰のものかを Kaggle に問い合わせる。値は出さない。
+username_of() {
+  kaggle_with "$1" kaggle config view 2>/dev/null | sed -n 's/^ *- *username: *//p;s/^ *username: *//p' | head -1
+}
+
+store_token() {
+  local name=$1 value=$2
+  case "$value" in KGAT_*) ;; *) die "Kaggle のアクセストークン (KGAT_ で始まる) ではない" ;; esac
+  mkdir -p "$ACCOUNTS_DIR/$name"
+  chmod 700 "$STORE" "$ACCOUNTS_DIR" "$ACCOUNTS_DIR/$name"
+  ( umask 077; printf '%s\n' "$value" > "$(account_token "$name")" )
+  local u; u=$(username_of "$(account_token "$name")")
+  if [ -n "$u" ]; then
+    printf '%s: アカウント "%s" を登録した (Kaggle ユーザー: %s)\n' "$SELF" "$name" "$u"
+  else
+    printf '%s: アカウント "%s" を登録したが、Kaggle でユーザー名を確認できなかった。トークンを見直す\n' "$SELF" "$name" >&2
+  fi
+}
+
+cmd_add() {
+  [ "${1:-}" = "--as" ] && [ -n "${2:-}" ] || die "使い方: $SELF add --as <名前> [--from-default | --from-file <path>]"
+  local name=$2; valid_name "$name"; shift 2
+  [ ! -f "$(account_token "$name")" ] || die "アカウント '$name' は既にある。消すなら '$SELF logout --account $name'"
+  local value
+  case "${1:-}" in
+    --from-default) [ -f "$GLOBAL_TOKEN" ] || die "$GLOBAL_TOKEN が無い"; value=$(head -1 "$GLOBAL_TOKEN" | tr -d '[:space:]') ;;
+    --from-file) [ -f "${2:-}" ] || die "--from-file にはトークンのファイルが要る"; value=$(head -1 "$2" | tr -d '[:space:]') ;;
+    "")
+      [ -t 0 ] || die "端末から実行する (トークンを貼り付ける) か、--from-file を使う"
+      printf 'https://www.kaggle.com/settings の API → Create New Token で出るトークンを貼り付ける (表示はされない): ' >&2
+      IFS= read -rs value; printf '\n' >&2
+      value=$(printf '%s' "$value" | tr -d '[:space:]') ;;
+    *) die "不明な引数: $1" ;;
+  esac
+  store_token "$name" "$value"
+  if root=$(find_root); then link_account "$root" "$name"; fi
+}
+
+link_account() {
+  local root=$1 name=$2
+  [ -f "$(account_token "$name")" ] || die "アカウント '$name' は未登録。'$SELF add --as $name' を実行する。登録済み: $(list_account_names | tr '\n' ' ')"
+  printf '%s\n' "$name" > "$root/$DIRNAME/account"
+  printf '%s: %s はアカウント "%s" を使う\n' "$SELF" "$root" "$name"
+}
+
+cmd_use() {
+  local name=${1:-}
+  [ -n "$name" ] || name=$(default_account)
+  [ -n "$name" ] || die "アカウント名が要る。例: $SELF use runnersnet   登録済み: $(list_account_names | tr '\n' ' ')"
+  valid_name "$name"
+  local root; root=$(find_root) || root=$(default_root)
+  ensure_project_dir "$root"
+  link_account "$root" "$name"
+}
+
+cmd_default() {
+  local name=${1:-}
+  if [ -z "$name" ]; then
+    name=$(default_account)
+    if [ -n "$name" ]; then printf '%s\n' "$name"; else printf '既定のアカウントは未設定\n'; fi
+    return 0
+  fi
+  valid_name "$name"
+  [ -f "$(account_token "$name")" ] || die "アカウント '$name' は未登録"
+  mkdir -p "$STORE"; printf '%s\n' "$name" > "$STORE/default"
+  printf "%s: 既定のアカウントを \"%s\" にした。'%s use' を名前なしで実行するとこれを指す\n" "$SELF" "$name" "$SELF"
+}
+
+cmd_accounts() {
+  local names; names=$(list_account_names)
+  if [ -z "$names" ]; then printf "登録済みのアカウントは無い。'%s add --as <名前>' で登録する\n" "$SELF"; return 0; fi
+  local def; def=$(default_account)
+  local n u mark
+  for n in $names; do
+    mark=""; if [ "$n" = "$def" ]; then mark=" [既定]"; fi
+    if [ -f "$(account_token "$n")" ]; then
+      u=$(username_of "$(account_token "$n")")
+      printf '%-16s %s%s\n' "$n" "${u:-（ユーザー名を確認できない）}" "$mark"
+    else
+      printf '%-16s トークンなし%s\n' "$n" "$mark"
+    fi
+  done
+}
+
+cmd_logout() {
+  if [ "${1:-}" = "--account" ]; then
+    local name=${2:-}; [ -n "$name" ] || die "--account にはアカウント名が要る"
+    valid_name "$name"
+    [ -d "$ACCOUNTS_DIR/$name" ] || die "アカウント '$name' は無い"
+    rm -rf "${ACCOUNTS_DIR:?}/$name"
+    if [ "$(default_account)" = "$name" ]; then rm -f "$STORE/default"; fi
+    printf '%s: アカウント "%s" を消した (Kaggle 側のトークンは失効していない。不要なら設定画面で Expire する)\n' "$SELF" "$name"
+    return 0
+  fi
+  local root; root=$(require_root)
+  local a; a=$(account_of "$root")
+  rm -f "$root/$DIRNAME/account"
+  printf '%s: %s はアカウント "%s" を指すのをやめた\n' "$SELF" "$root" "${a:-（なし）}"
+}
+
+cmd_status() {
+  local root
+  if [ -n "${KAGGLE_API_TOKEN:-}" ] || [ -n "${KAGGLE_API_V1_TOKEN_PATH:-}" ]; then
+    printf '注意         : シェルに KAGGLE_API_TOKEN / KAGGLE_API_V1_TOKEN_PATH が設定されている。素の kaggle はこれを使う\n'
+  fi
+  if ! root=$(find_root); then
+    printf 'kgauth: 未設定 (この階層に %s が無い)\n' "$DIRNAME"
+    if [ -f "$GLOBAL_TOKEN" ]; then
+      printf 'kaggle は %s を使う (ユーザー: %s) → アカウント取り違えの危険あり\n' "$GLOBAL_TOKEN" "$(username_of "$GLOBAL_TOKEN")"
+    fi
+    printf "'%s use <アカウント名>' で分離できる\n" "$SELF"
+    return 0
+  fi
+  local a; a=$(account_of "$root")
+  printf 'project      : %s\n' "$root"
+  printf 'account      : %s\n' "${a:-（未指定）}"
+  if [ -n "$a" ] && [ -f "$(account_token "$a")" ]; then
+    printf 'token        : %s\n' "$(account_token "$a")"
+    printf 'kaggle user  : %s\n' "$(username_of "$(account_token "$a")")"
+  else
+    printf "token        : なし ('%s add --as <名前>' が必要)\n" "$SELF"
+  fi
+}
+
+cmd_run() {
+  [ "$#" -gt 0 ] || die "実行するコマンドが無い。例: $SELF run -- kaggle kernels list --mine"
+  if [ "$1" = "--" ]; then shift; fi
+  local t; t=$(token_of_root "$(require_root)")
+  kaggle_with "$t" "$@"
+}
+
+cmd_kaggle() {
+  local t; t=$(token_of_root "$(require_root)")
+  kaggle_with "$t" kaggle "$@"
+}
+
+usage() {
+  cat <<'USAGE'
+kgauth — Kaggle の API トークンをアカウント単位で保存し、プロジェクトごとに使い分ける
+
+アカウントを登録する:
+  kgauth add --as <名前>                  トークンを貼り付けて ~/.kgauth/accounts/<名前> に保存
+  kgauth add --as <名前> --from-default   ~/.kaggle/access_token を取り込む (元は消さない)
+  kgauth add --as <名前> --from-file <p>  ファイルから取り込む
+  kgauth accounts                         登録済みの一覧と Kaggle のユーザー名
+  kgauth default [名前]                   'kgauth use' を名前なしで実行したときのアカウント
+
+プロジェクトで使う:
+  kgauth use [名前]               このプロジェクトでそのアカウントを使う (.kgauth を作る)
+  kgauth status                   どのアカウントが有効かを表示
+  kgauth kaggle <args>            このプロジェクトのアカウントで kaggle を実行
+  kgauth run -- <cmd>             任意のコマンドに KAGGLE_API_TOKEN を付けて実行
+
+外す:
+  kgauth logout                   このプロジェクトの紐付けを外す
+  kgauth logout --account <名前>  アカウントのトークンを消す
+
+.kgauth は最も近い祖先まで遡って探す。サブディレクトリからでも効く。
+USAGE
+}
+
+case "${1:-}" in
+  add|login)  shift; cmd_add "$@" ;;
+  use|init)   shift; cmd_use "$@" ;;
+  accounts)   shift || true; cmd_accounts ;;
+  default)    shift; cmd_default "$@" ;;
+  logout)     shift; cmd_logout "$@" ;;
+  status|whoami) shift || true; cmd_status ;;
+  run|exec)   shift; cmd_run "$@" ;;
+  kaggle)     shift; cmd_kaggle "$@" ;;
+  ""|-h|--help|help) usage ;;
+  *) die "不明なサブコマンド: $1 ('$SELF --help')" ;;
+esac

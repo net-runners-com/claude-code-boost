@@ -1,0 +1,7 @@
+{
+  "env": { "CLAUDE_MODE": "review" },
+  "permissions": {
+    "defaultMode": "plan",
+    "deny": [ "Edit(**)", "Write(**)", "MultiEdit(**)", "NotebookEdit(**)" ]
+  }
+}

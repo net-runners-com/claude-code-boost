@@ -1,0 +1,11 @@
+{
+  "name": "sample",
+  "stages": [
+    {"id": "env", "on": "session.start",
+     "run": "echo \"CLAUDE_ENV=${CLAUDE_ENV:-unset}\"", "inject": true},
+    {"id": "verify", "on": "stop",
+     "run": "npm test --silent",
+     "gate": "exit0",
+     "on_fail": "テストが通っていない: {stderr}"}
+  ]
+}

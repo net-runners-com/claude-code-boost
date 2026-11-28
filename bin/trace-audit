@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""trace-audit [run-dir] — プロキシの取りこぼしを独立観測と突き合わせて検査する。
+
+sockets.tsv（lsof による実際のソケット）と index.jsonl（プロキシが復号できたフロー）を
+比較し、「プロキシを通らずに外へ出た通信」を列挙する。引数なしで最新 run。
+"""
+import collections, glob, json, os, re, sys
+
+root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                    "build-analysis", "trace", "runs")
+run = sys.argv[1] if len(sys.argv) > 1 else max(
+    glob.glob(os.path.join(root, "*")), key=os.path.getmtime, default=None)
+if not run or not os.path.isdir(run):
+    sys.exit("trace-audit: run が無い: %s" % run)
+print(run, "\n")
+
+def load_jsonl(name):
+    p = os.path.join(run, name)
+    if not os.path.exists(p):
+        return []
+    out = []
+    for l in open(p):
+        try: out.append(json.loads(l))
+        except Exception: pass
+    return out
+
+flows = load_jsonl("index.jsonl")
+proxy_hosts = {f["url"].split("/")[2].split(":")[0] for f in flows if f.get("url")}
+connects = {c["authority"].split(":")[0] for c in load_jsonl("connects.jsonl")}
+anomalies = load_jsonl("anomalies.jsonl")
+
+# プロキシのポートを mitmdump のリッスン先から推定
+port = None
+sock_path = os.path.join(run, "sockets.tsv")
+rows = []
+if os.path.exists(sock_path):
+    for l in open(sock_path):
+        p = l.rstrip("\n").split("\t")
+        if len(p) < 6:
+            continue
+        t, cmd, pid, typ, proto, name = p[0], p[1], p[2], p[3], p[4], p[5]
+        rows.append({"t": t, "cmd": cmd, "pid": pid, "type": typ,
+                     "proto": proto, "name": name})
+
+# lsof -F の出力には (LISTEN) 等の状態が入らないので、
+# 「claude 側が最も多く繋いだローカルポート」をプロキシのポートとみなす。
+if port is None:
+    cand = collections.Counter()
+    for r in rows:
+        if "->" in r["name"] and r["proto"] == "TCP":
+            rem = r["name"].split("->", 1)[1].split()[0]
+            h, _, pt = rem.rpartition(":")
+            if h.strip("[]") in ("127.0.0.1", "::1"):
+                cand[pt] += 1
+    if cand:
+        port = cand.most_common(1)[0][0]
+
+LOCAL = ("127.0.0.1", "::1", "localhost", "[::1]")
+tcp_out = collections.Counter()   # プロキシ非経由の外向き TCP
+via_proxy = collections.Counter()
+udp = collections.Counter()
+unix = collections.Counter()
+
+for r in rows:
+    cmd, proto, name = r["cmd"], r["proto"], r["name"]
+    if "mitmdump" in cmd:
+        continue                       # プロキシ自身の外向きは当然あるので除外
+    if r["type"] == "unix" or proto == "unix":
+        unix[name.split()[0]] += 1
+        continue
+    if proto == "UDP":
+        udp[name] += 1
+        continue
+    if "LISTEN" in name:
+        continue
+    if "->" not in name:
+        continue                        # LISTEN 等
+    remote = name.split("->", 1)[1].split()[0]
+    host, _, rport = remote.rpartition(":")
+    host = host.strip("[]")
+    if host in LOCAL and port and rport == port:
+        via_proxy[cmd] += 1
+    elif host in LOCAL:
+        tcp_out[("LOCAL(非プロキシ)", cmd, remote, r["pid"])] += 1
+    else:
+        tcp_out[("外部直通", cmd, remote, r["pid"])] += 1
+
+print("== プロキシが復号したフロー ==")
+print(f"  {len(flows)} フロー / {len(proxy_hosts)} ホスト: {', '.join(sorted(proxy_hosts))}")
+if port:
+    print(f"  proxy listen port: {port}")
+print(f"  プロキシ宛て接続を持っていたプロセス: {dict(via_proxy) or '(観測なし)'}\n")
+
+print("== CONNECT は来たが中身が見えなかった相手 ==")
+unseen = connects - proxy_hosts
+print(f"  {', '.join(sorted(unseen)) if unseen else '(なし)'}\n")
+
+print("== TLS 失敗 / フローエラー ==")
+if anomalies:
+    c = collections.Counter(a["kind"] for a in anomalies)
+    for k, v in c.most_common():
+        print(f"  {v:4d}  {k}")
+    for a in anomalies[:10]:
+        print(f"        {json.dumps(a['detail'], ensure_ascii=False)[:150]}")
+else:
+    print("  (なし) — 全フローが mitmproxy CA で成立した")
+print()
+
+# pid -> コマンドライン
+procs = {}
+pp = os.path.join(run, "sockets.procs.tsv")
+if os.path.exists(pp):
+    for l in open(pp):
+        f = l.rstrip("\n").split("\t")
+        if len(f) >= 3:
+            procs[f[1]] = f[2]
+
+print("== プロキシを通らなかった TCP（取りこぼし候補）==")
+if tcp_out:
+    for (kind, cmd, remote, pid), n in tcp_out.most_common(40):
+        print(f"  {n:4d}  [{kind}] {cmd:<16} {remote}")
+        cl = procs.get(pid)
+        if cl:
+            print(f"        pid {pid}: {cl[:150]}")
+else:
+    print("  (なし)")
+print()
+
+print("== UDP（DNS 等・プロキシでは原理的に見えない）==")
+for k, v in udp.most_common(10):
+    print(f"  {v:4d}  {k[:90]}")
+if not udp:
+    print("  (観測なし)")
+print()
+
+print("== unix domain socket（プロキシでは原理的に見えない）==")
+for k, v in unix.most_common(10):
+    print(f"  {v:4d}  {k[:90]}")
+if not unix:
+    print("  (観測なし)")
+
+print()
+print("== DNS（mDNSResponder 統合ログ / macOS ではアプリは UDP:53 を開かない）==")
+dns_path = os.path.join(run, "dns.ndjson")
+if os.path.exists(dns_path) and os.path.getsize(dns_path) > 0:
+    clients = collections.Counter()
+    qtypes = collections.Counter()
+    masked = plain = lines = 0
+    names = collections.Counter()
+    for l in open(dns_path, errors="replace"):
+        lines += 1
+        try:
+            msg = json.loads(l).get("eventMessage", "")
+        except Exception:
+            continue
+        m = re.search(r"client pid: (\d+) \(([^)]*)", msg)
+        if m:
+            clients[f"{m.group(2)} (pid {m.group(1)})"] += 1
+        m = re.search(r"qtype: (\w+)", msg)
+        if m:
+            qtypes[m.group(1)] += 1
+        if "mask.hash" in msg:
+            masked += 1
+        else:
+            m = re.search(r"qname: ([A-Za-z0-9][\w.-]*\.[A-Za-z]{2,})", msg)
+            if m:
+                plain += 1
+                names[m.group(1).lower().rstrip(".")] += 1
+    print(f"  ログ {lines} 行 / qname 伏字 {masked} 件 / 平文 {plain} 件")
+    print("  問い合わせた実プロセス:")
+    for k, v in clients.most_common(10):
+        print(f"    {v:4d}  {k}")
+    print(f"  qtype: {dict(qtypes)}")
+    if names:
+        for k, v in names.most_common(15):
+            mark = "  (プロキシでも観測)" if k in proxy_hosts else ""
+            print(f"    {v:4d}  {k}{mark}")
+    if masked and not names:
+        print("  → macOS がホスト名をプライベートデータとして伏字にしている。")
+        print("     平文で出すには private-data logging の構成プロファイル導入 (sudo) が必要。")
+        print("     ホスト名だけなら pcap (TRACE_PCAP=1) の dns.qry.name で取れる。")
+
+print("== unix socket IPC（socat 中継）==")
+ipc = os.path.join(run, "ipc.hexdump.log")
+if os.path.exists(ipc) and os.path.getsize(ipc) > 0:
+    txt = open(ipc, errors="replace").read()
+    print(f"  {len(txt)} bytes / 方向マーカー: > {txt.count(chr(10)+'> ')} 件, < {txt.count(chr(10)+'< ')} 件")
+    howto = os.path.join(run, "ipc-howto.txt")
+    if os.path.exists(howto):
+        print("  " + open(howto).read().strip().replace(chr(10), chr(10) + "  "))
+else:
+    print("  (記録なし。TRACE_IPC=1 で中継を立て、子セッションを")
+    print("   CLAUDE_CODE_MESSAGING_SOCKET=<run>/ipc-relay.sock で起動する)")
+
+print()
+print("== pcap（UDP・QUIC・プロキシ非経由を含む全パケット）==")
+pcap = os.path.join(run, "all.pcap")
+if os.path.exists(pcap) and os.path.getsize(pcap) > 24:
+    import shutil, subprocess
+    tsh = shutil.which("tshark")
+    if not tsh:
+        print(f"  all.pcap {os.path.getsize(pcap)} bytes（tshark が無いので要約できない）")
+    else:
+        def tf(args):
+            try:
+                return subprocess.run([tsh, "-r", pcap] + args, capture_output=True,
+                                      text=True, timeout=120).stdout
+            except Exception as e:
+                return ""
+        sni = collections.Counter(
+            x for x in tf(["-Y", "tls.handshake.type==1", "-T", "fields",
+                           "-e", "tls.handshake.extensions_server_name"]).split() if x)
+        print(f"  TLS SNI {len(sni)} ホスト:")
+        for k, v in sni.most_common(20):
+            mark = "" if k in proxy_hosts else "   <-- プロキシ未観測"
+            print(f"    {v:4d}  {k}{mark}")
+        q = tf(["-Y", "quic", "-T", "fields", "-e", "ip.dst"]).split()
+        print(f"  QUIC パケット: {len(q)} 件" + (f" 宛先 {sorted(set(q))}" if q else " (HTTP/3 は不在)"))
+        d53 = collections.Counter(
+            x for x in tf(["-Y", "dns.flags.response==0", "-T", "fields",
+                           "-e", "dns.qry.name"]).split() if x)
+        print(f"  DNS クエリ {len(d53)} ホスト:")
+        for k, v in d53.most_common(15):
+            print(f"    {v:4d}  {k}")
+else:
+    print("  (all.pcap が無い。TRACE_PCAP=1 で取る。sudo のパスワードを聞かれる)")

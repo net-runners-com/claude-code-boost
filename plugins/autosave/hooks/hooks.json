@@ -1,0 +1,12 @@
+{
+  "hooks": {
+    "Stop": [
+      { "hooks": [ { "type": "command",
+        "command": "[ -f '${CLAUDE_PLUGIN_ROOT}/bin/autosave' ] && python3 '${CLAUDE_PLUGIN_ROOT}/bin/autosave' || exit 0" } ] }
+    ],
+    "SessionEnd": [
+      { "hooks": [ { "type": "command",
+        "command": "[ -f '${CLAUDE_PLUGIN_ROOT}/bin/autosave' ] && python3 '${CLAUDE_PLUGIN_ROOT}/bin/autosave' || exit 0" } ] }
+    ]
+  }
+}

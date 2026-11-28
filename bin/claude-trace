@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# Claude Code の全 HTTPS 通信を mitmproxy で復号し、ヘッダー・ボディ込みで保存して起動する。
+#
+# 使い方:
+#   ./bin/claude-trace [通常の claude 引数...]
+#   TRACE_PORT=8091 TRACE_OUT=/path ./bin/claude-trace
+#   CLAUDE_REAL=/opt/homebrew/bin/claude ./bin/claude-trace     # プロジェクト wrapper を介さない
+#
+# 出力: build-analysis/trace/runs/<UTC timestamp>/
+#   index.jsonl … 全フロー一覧 / NNNN-*/ … フロー毎の生ヘッダ・ボディ・SSE
+#   claude-debug.log … claude --debug の標準エラー
+#
+# 注意: ダンプには Authorization / x-api-key と会話全文がそのまま入る。
+#       出力ディレクトリは 0700。共有・コミット前に必ず中身を確認する。
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+root="$(dirname "$here")"
+
+PORT="${TRACE_PORT:-8091}"
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+OUT="${TRACE_OUT:-$root/build-analysis/trace/runs/$STAMP}"
+ADDON="$root/build-analysis/trace/mitm-trace.py"
+CA="$HOME/.mitmproxy/mitmproxy-ca-cert.pem"
+
+command -v mitmdump >/dev/null || { echo "claude-trace: mitmdump が無い (brew install mitmproxy)" >&2; exit 127; }
+[ -f "$ADDON" ] || { echo "claude-trace: addon が無い: $ADDON" >&2; exit 1; }
+
+mkdir -p "$OUT"; chmod 700 "$OUT"
+
+# 初回は CA を生成させる
+if [ ! -f "$CA" ]; then
+  echo "claude-trace: mitmproxy CA を生成中..."
+  mitmdump --version >/dev/null 2>&1 || true
+  timeout 5 mitmdump -q -p "$PORT" >/dev/null 2>&1 || true
+fi
+[ -f "$CA" ] || { echo "claude-trace: CA が生成されなかった: $CA" >&2; exit 1; }
+
+# 既存のリスナーを検出
+if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+  echo "claude-trace: port $PORT が既に使用中。TRACE_PORT で変えて再実行" >&2; exit 1
+fi
+
+mitmdump -q --listen-host 127.0.0.1 --listen-port "$PORT" \
+  -s "$ADDON" --set "traceout=$OUT" \
+  >"$OUT/mitmdump.log" 2>&1 &
+MITM=$!
+cleanup() { kill "$MITM" 2>/dev/null || true; wait "$MITM" 2>/dev/null || true; }
+trap cleanup EXIT INT TERM
+
+# 起動待ち
+for _ in $(seq 1 50); do
+  lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1 && break
+  sleep 0.1
+done
+lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1 || {
+  echo "claude-trace: mitmdump が起動しなかった。$OUT/mitmdump.log を見る" >&2; exit 1; }
+
+echo "claude-trace: proxy 127.0.0.1:$PORT  ->  $OUT"
+
+# 実体の claude（既定はプロジェクト wrapper）
+real="${CLAUDE_REAL:-$here/claude}"
+[ -x "$real" ] || { echo "claude-trace: 実行できない: $real" >&2; exit 127; }
+
+export HTTPS_PROXY="http://127.0.0.1:$PORT"
+export HTTP_PROXY="http://127.0.0.1:$PORT"
+export https_proxy="$HTTPS_PROXY"
+export http_proxy="$HTTP_PROXY"
+# 既定ではローカル（MCP の HTTP サーバ等）を素通しする。
+# TRACE_LOCAL=1 で localhost もプロキシ経由にする（壊れる MCP があり得る）。
+if [ "${TRACE_LOCAL:-0}" = "1" ]; then
+  export NO_PROXY=""; export no_proxy=""
+  echo "claude-trace: TRACE_LOCAL=1 — localhost もキャプチャする"
+else
+  export NO_PROXY="localhost,127.0.0.1,::1,.local"
+  export no_proxy="$NO_PROXY"
+fi
+export NODE_EXTRA_CA_CERTS="$CA"
+# Node の組み込み fetch/undici は既定で *_PROXY を無視する。
+# 子プロセスの MCP サーバ（mcp-remote 等）を取りこぼさないために有効化する。
+export NODE_USE_ENV_PROXY=1
+export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--use-env-proxy"
+# Claude Code / SDK 側の詳細ログ
+export ANTHROPIC_LOG=debug
+export DEBUG="${DEBUG:-1}"
+
+# ---- プロキシに乗らなかった通信を検出するための独立観測 ----
+AUX=()   # 停止すべき補助プロセス
+
+SOCKWATCH="$root/build-analysis/trace/sockwatch.sh"
+if [ -x "$SOCKWATCH" ]; then
+  "$SOCKWATCH" "$OUT/sockets.tsv" "$$" 0.4 >/dev/null 2>&1 &
+  AUX+=($!)
+  echo "claude-trace: sockwatch -> sockets.tsv"
+fi
+
+# DNS: macOS は mDNSResponder が解決を代行するのでアプリは UDP:53 を開かない。
+# 統合ログから採る（sudo 不要）。TRACE_DNS=0 で無効。
+DNSWATCH="$root/build-analysis/trace/dnswatch.sh"
+if [ "${TRACE_DNS:-1}" = "1" ] && [ -x "$DNSWATCH" ]; then
+  "$DNSWATCH" "$OUT/dns.ndjson" "$$" >/dev/null 2>&1 &
+  AUX+=($!)
+  echo "claude-trace: dnswatch -> dns.ndjson"
+fi
+
+# unix socket IPC: TRACE_IPC=1 で中継を立てる（子セッション用、下記 ipc-howto.txt 参照）
+IPCWATCH="$root/build-analysis/trace/ipcwatch.sh"
+if [ "${TRACE_IPC:-0}" = "1" ] && [ -x "$IPCWATCH" ]; then
+  "$IPCWATCH" "$OUT" "$$" >/dev/null 2>&1 &
+  AUX+=($!)
+  echo "claude-trace: ipcwatch -> ipc.hexdump.log (使い方は ipc-howto.txt)"
+fi
+
+# pcap: UDP/QUIC/プロキシ非経由を含む全パケット。sudo が必要なのでパスワードを聞かれる。
+PCAP=""
+if [ "${TRACE_PCAP:-0}" = "1" ]; then
+  if command -v tcpdump >/dev/null; then
+    echo "claude-trace: pcap を取るため sudo を要求する（UDP/53・UDP/443 を含む全パケット）"
+    sudo tcpdump -i any -s 0 -U -w "$OUT/all.pcap" \
+      'not (tcp port 22) and not (tcp port '"$PORT"' and host 127.0.0.1)' \
+      >"$OUT/tcpdump.log" 2>&1 &
+    PCAP=$!
+    sleep 1.5
+    echo "claude-trace: pcap -> all.pcap"
+  else
+    echo "claude-trace: tcpdump が無いので pcap は取らない" >&2
+  fi
+fi
+
+stop_aux() {
+  for p in ${AUX[@]+"${AUX[@]}"}; do kill "$p" 2>/dev/null || true; done
+  [ -n "$PCAP" ] && { sudo kill -INT "$PCAP" 2>/dev/null || kill "$PCAP" 2>/dev/null || true; }
+  return 0
+}
+cleanup2() { stop_aux; cleanup; }
+trap cleanup2 EXIT INT TERM
+
+set +e
+"$real" --debug "$@" 2>>"$OUT/claude-debug.log"
+rc=$?
+set -e
+stop_aux
+sleep 0.5
+
+echo
+echo "claude-trace: 終了 (rc=$rc)"
+if [ -f "$OUT/index.jsonl" ]; then
+  echo "  フロー数: $(wc -l < "$OUT/index.jsonl" | tr -d ' ')"
+  echo "  宛先内訳:"
+  python3 -c '
+import json,sys,collections
+c=collections.Counter()
+for l in open(sys.argv[1]):
+    try: c[json.loads(l)["url"].split("/")[2]]+=1
+    except Exception: pass
+for k,v in c.most_common(): print(f"    {v:5d}  {k}")
+' "$OUT/index.jsonl"
+fi
+for f in anomalies.jsonl connects.jsonl; do
+  [ -s "$OUT/$f" ] && echo "  $f: $(wc -l < "$OUT/$f" | tr -d ' ') 件"
+done
+[ -s "$OUT/sockets.tsv" ] && echo "  sockets.tsv: $(wc -l < "$OUT/sockets.tsv" | tr -d ' ') 行"
+[ -s "$OUT/dns.ndjson" ] && echo "  dns.ndjson: $(wc -l < "$OUT/dns.ndjson" | tr -d ' ') 行"
+[ -s "$OUT/ipc.hexdump.log" ] && echo "  ipc.hexdump.log: $(wc -c < "$OUT/ipc.hexdump.log" | tr -d ' ') bytes"
+[ -s "$OUT/all.pcap" ] && echo "  all.pcap: $(wc -c < "$OUT/all.pcap" | tr -d ' ') bytes"
+echo "  出力: $OUT"
+echo "  監査: ./bin/trace-audit $OUT"
+exit "$rc"

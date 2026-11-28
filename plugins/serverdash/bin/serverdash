@@ -1,0 +1,75 @@
+#!/usr/bin/env node
+// serverdash — ローカルで起動中のサーバーと登録済みホスティング URL の一覧ダッシュボード
+// 使い方: serverdash            → http://127.0.0.1:3999 で起動（既に起動済みならその旨表示）
+//         serverdash --list    → ターミナルに一覧を表示して終了
+// 登録 URL は ~/.superset/hosted-urls.json（ダッシュボード上でも追加・削除可）
+const http=require("http"),{execSync}=require("child_process"),fs=require("fs"),path=require("path"),os=require("os");
+const PORT=3999;
+const REG=path.join(os.homedir(),".superset/hosted-urls.json");
+const NAMES={3100:"経営ボード（Paperclip）",3110:"会計アプリ（JMYNEXUS）",3999:"サーバー一覧（このページ）",11434:"Ollama",27017:"MongoDB",5432:"PostgreSQL(Docker)",6379:"Redis(Docker)",8080:"MCPJungle",54329:"Paperclip 内蔵 Postgres"};
+const SKIP=new Set([5037,62982,49286,9010,51741,56518,61804,48033,37777,1080]); // adb・アプリ内部ポートなどノイズ
+function readReg(){try{return JSON.parse(fs.readFileSync(REG,"utf8"))}catch{return[]}}
+function writeReg(l){fs.writeFileSync(REG,JSON.stringify(l,null,1))}
+function cwdOf(pid){try{const o=execSync(`lsof -a -p ${pid} -d cwd -Fn 2>/dev/null`,{encoding:"utf8"});const m=o.match(/\nn(.+)/);return m?m[1]:""}catch{return""}}
+function scan(){
+  let out="";try{out=execSync("lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null",{encoding:"utf8"})}catch{}
+  const seen=new Map();
+  for(const line of out.split("\n").slice(1)){const c=line.trim().split(/\s+/);if(c.length<9)continue;
+    const cmd=c[0],pid=Number(c[1]);const m=c[8].match(/(?:127\.0\.0\.1|\*|\[::1?\]|localhost):(\d+)$/);if(!m)continue;
+    const port=Number(m[1]);if(SKIP.has(port)||port<80)continue;
+    if(!seen.has(port))seen.set(port,{port,cmd,pid});}
+  const rows=[...seen.values()].sort((a,b)=>a.port-b.port);
+  for(const r of rows){const cwd=cwdOf(r.pid);r.cwd=cwd;
+    const mp=cwd.match(/\.superset\/projects\/([^\/]+)/)||cwd.match(/\/([^\/]+)$/);r.project=mp?mp[1]:"";
+    r.name=NAMES[r.port]||"";r.url=`http://127.0.0.1:${r.port}/`}
+  return rows}
+if(process.argv.includes("--list")){for(const r of scan())console.log(String(r.port).padEnd(7),(r.name||r.cmd).padEnd(28),r.project||"");process.exit(0)}
+const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+function page(){const rows=scan();const reg=readReg();
+  const item=(url,name,tag,right)=>`<a class="row" href="${esc(url)}" target="_blank"><span class="dot"></span><span class="nm">${esc(name)}</span><span class="url">${esc(url)}</span>${tag?`<span class="tag">${esc(tag)}</span>`:""}<span class="sp"></span>${right||""}</a>`;
+  return `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>サーバー一覧</title>
+<style>
+:root{--bg:#fff;--text:#1a1a1a;--muted:#8a8a8a;--line:#ececec;--line2:#f2f2f2;--accent:#1a1a1a}
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Hiragino Sans","Noto Sans JP",sans-serif;background:var(--bg);color:var(--text);font-size:14px;-webkit-font-smoothing:antialiased}
+.topbar{position:sticky;top:0;background:#fff;border-bottom:1px solid var(--line);padding:14px 26px;font-size:13.5px;font-weight:700}
+main{max-width:960px;margin:0 auto;padding:36px 26px 60px}
+.eyebrow{font-size:12px;color:var(--muted);letter-spacing:.08em;margin-bottom:2px}
+h1{font-size:28px;font-weight:700;margin:0 0 6px}
+.desc{color:var(--muted);font-size:14px;margin:0 0 4px}
+.hr{border-bottom:1px solid var(--line);margin:22px 0}
+h2{font-size:12px;color:var(--muted);font-weight:500;letter-spacing:.04em;margin:26px 0 4px}
+.row{display:flex;align-items:center;gap:12px;padding:11px 12px;margin:0 -12px;border-radius:10px;text-decoration:none;color:inherit;border-bottom:1px solid var(--line2)}
+.row:hover{background:#fafafa}
+.dot{width:7px;height:7px;border-radius:50%;background:#16a34a;flex:none}
+.nm{font-weight:600;font-size:14px;min-width:210px}
+.url{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;color:var(--muted)}
+.tag{font-size:11px;color:#555;background:#f2f2f2;border-radius:6px;padding:2px 8px;white-space:nowrap}
+.sp{flex:1}.pid{color:#b8b8b8;font-size:11.5px;font-variant-numeric:tabular-nums}
+button{font:inherit;padding:7px 13px;border:1px solid #e3e3e3;border-radius:10px;background:#fff;cursor:pointer}button:hover{background:#fafafa}
+button.p{background:#1a1a1a;color:#fff;border-color:#1a1a1a;font-weight:600}
+button.link{border:none;background:none;color:#b0b0b0;padding:4px 8px;font-size:12px}button.link:hover{color:#dc2626;background:none}
+input{font:inherit;padding:8px 11px;border:1px solid #e3e3e3;border-radius:10px}input:focus{outline:none;border-color:#1a1a1a;box-shadow:0 0 0 1px #1a1a1a}
+form{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 0}
+.foot{color:#b8b8b8;font-size:12px;margin-top:26px}code{background:#f2f2f2;padding:1px 6px;border-radius:5px;font-size:12px}
+a.plain{color:#1a1a1a}
+</style></head><body>
+<div class="topbar">サーバー一覧</div>
+<main>
+<div class="eyebrow">ローカル</div>
+<h1>サーバー一覧</h1>
+<p class="desc">起動中のローカルサーバーと、登録したホスティング URL。30 秒ごとに自動更新します。</p>
+<div class="hr"></div>
+<h2>起動中のローカルサーバー（${rows.length}）</h2>
+${rows.map(r=>item(r.url,r.name||r.cmd,r.project,`<span class="pid">pid ${r.pid}</span>`)).join("")||'<p class="desc">なし</p>'}
+<h2>ホスティング済み・よく使う URL（${reg.length}）</h2>
+${reg.map((u,i)=>item(u.url,u.title||u.url,"",`<button class="link" onclick="event.preventDefault();event.stopPropagation();fetch('/del?i=${i}',{method:'POST'}).then(()=>location.reload())">削除</button>`)).join("")||'<p class="desc">まだありません。下のフォームから登録してください。</p>'}
+<form method="post" action="/add"><input name="title" placeholder="名前（例: 会社サイト）" style="min-width:180px"><input name="url" placeholder="https://…" style="min-width:320px" required><button class="p">追加</button></form>
+<p class="foot">登録先: <code>~/.superset/hosted-urls.json</code> ／ CLI: <code>serverdash --list</code></p>
+<script>setTimeout(()=>location.reload(),30000)</script>
+</main></body></html>`}
+const srv=http.createServer((req,res)=>{const u=new URL(req.url,"http://x");
+  if(req.method==="POST"&&u.pathname==="/add"){let b="";req.on("data",d=>b+=d).on("end",()=>{const p=new URLSearchParams(b);const url=(p.get("url")||"").trim();if(/^https?:\/\//.test(url)){const l=readReg();l.push({title:(p.get("title")||"").trim(),url});writeReg(l)}res.writeHead(302,{Location:"/"});res.end()});return}
+  if(req.method==="POST"&&u.pathname==="/del"){const l=readReg();const i=Number(u.searchParams.get("i"));if(l[i])l.splice(i,1);writeReg(l);res.end("ok");return}
+  res.writeHead(200,{"Content-Type":"text/html; charset=utf-8"});res.end(page())});
+srv.on("error",e=>{if(e.code==="EADDRINUSE"){console.log(`already running: http://127.0.0.1:${PORT}/`);process.exit(0)}throw e});
+srv.listen(PORT,"127.0.0.1",()=>console.log(`サーバー一覧: http://127.0.0.1:${PORT}/`));

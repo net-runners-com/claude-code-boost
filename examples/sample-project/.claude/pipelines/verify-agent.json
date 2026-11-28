@@ -1,0 +1,10 @@
+{
+  "name": "verify-agent",
+  "stages": [
+    {"id": "start", "on": "subagent.start", "match": {"agent": "verify-app"},
+     "run": "echo 'verify-app: 検証は npm test の結果を必ず引用すること'", "inject": true},
+    {"id": "done", "on": "subagent.stop", "match": {"agent": "verify-app"},
+     "run": "npm test --silent", "gate": "exit0",
+     "on_fail": "verify-app 完了前にテストが通っていない: {stderr}"}
+  ]
+}

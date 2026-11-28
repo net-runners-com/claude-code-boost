@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "mem0-local": {
+      "command": "${HOME}/tools/mem0-mcp/.venv/bin/python",
+      "args": [
+        "${HOME}/tools/mem0-mcp/server.py"
+      ],
+      "env": {
+        "OLLAMA_HOST": "http://localhost:11434",
+        "MEM0_USER": "pentest"
+      }
+    }
+  }
+}

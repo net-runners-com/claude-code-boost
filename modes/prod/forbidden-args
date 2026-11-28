@@ -1,0 +1,8 @@
+--dangerously-skip-permissions
+--allow-dangerously-skip-permissions
+--bare
+--safe-mode
+bypassPermissions
+dontAsk
+acceptEdits
+auto
